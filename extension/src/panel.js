@@ -1,0 +1,622 @@
+import { api, clearKey, ext, generateKey, getKey, setBadge, setKey } from "./api.js";
+
+const app = document.getElementById("app");
+const notice = document.getElementById("notice");
+const details = document.getElementById("details");
+const detailsNotice = h("p", { className: "notice", role: "alert", hidden: true });
+const REFRESH_MS = 60_000;
+
+let overview;
+let groupId;
+let listId;
+let screen = "main"; // "welcome", "main" or "settings"
+
+// ---- Helpers ----
+
+// Builds elements from text only, so nothing typed by a group member can become HTML.
+function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  for (const [name, value] of Object.entries(props ?? {})) {
+    if (name.startsWith("on")) el.addEventListener(name.slice(2), value);
+    else if (name in el) el[name] = value;
+    else el.setAttribute(name, value);
+  }
+  el.append(...children.flat().filter((c) => c != null && c !== false));
+  return el;
+}
+
+function showError(error) {
+  // The open details cover the page, so the message has to appear inside them.
+  const target = details.open ? detailsNotice : notice;
+  target.textContent = error.message;
+  target.hidden = false;
+}
+
+// Runs an action with its button disabled, and shows any failure at the top.
+async function run(button, action) {
+  notice.hidden = detailsNotice.hidden = true;
+  if (button) button.disabled = true;
+  try {
+    await action();
+  } catch (error) {
+    showError(error);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+const btn = (label, action, className = "") =>
+  h("button", { type: "button", className, onclick: (e) => run(e.currentTarget, action) }, label);
+
+// The first click asks, the second acts.
+function confirmBtn(label, question, action) {
+  const button = btn(label, async () => {
+    if (button.textContent !== question) {
+      button.textContent = question;
+      setTimeout(() => (button.textContent = label), 4000);
+      return;
+    }
+    await action();
+  }, "link danger");
+  return button;
+}
+
+function form(action, ...children) {
+  return h(
+    "form",
+    {
+      onsubmit: (e) => {
+        e.preventDefault();
+        run(e.submitter, action);
+      },
+    },
+    ...children,
+  );
+}
+
+const submit = (label) => h("button", { type: "submit", className: "primary" }, label);
+
+const field = (label, props) => h("input", { "aria-label": label, placeholder: label, required: true, ...props });
+
+function copyBtn(label, text) {
+  const button = btn(label, async () => {
+    await navigator.clipboard.writeText(text);
+    button.textContent = "Copied";
+    setTimeout(() => (button.textContent = label), 2000);
+  });
+  return button;
+}
+
+function when(ms) {
+  const minutes = Math.round((Date.now() - ms) / 60_000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 24 * 60) return `${Math.round(minutes / 60)} h ago`;
+  return new Date(ms).toLocaleDateString(undefined, { dateStyle: "medium" });
+}
+
+function siteOf(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return url;
+  }
+}
+
+const currentGroup = () => overview.groups.find((g) => g.id === groupId);
+
+// ---- Loading ----
+
+async function loadOverview() {
+  overview = await api("GET", "/overview");
+  const saved = await ext.storage.local.get(["groupId", "listId"]);
+  groupId ??= saved.groupId;
+  listId ??= saved.listId;
+  const group = currentGroup() ?? overview.groups[0];
+  groupId = group?.id;
+  listId = (group?.lists.find((l) => l.id === listId) ?? group?.lists[0])?.id;
+  setBadge(overview);
+}
+
+async function refresh() {
+  await loadOverview();
+  await render();
+}
+
+async function select(newGroupId, newListId) {
+  groupId = newGroupId;
+  listId = newListId ?? overview.groups.find((g) => g.id === groupId)?.lists[0]?.id;
+  await ext.storage.local.set({ groupId, listId });
+  await refresh();
+}
+
+let renderCount = 0;
+async function render() {
+  const current = ++renderCount;
+  const views = { welcome: welcomeView, main: mainView, settings: settingsView };
+  const content = await views[screen]();
+  // A slower, older render must not replace a newer one.
+  if (current === renderCount) app.replaceChildren(...content.filter(Boolean));
+}
+
+async function show(name) {
+  screen = name;
+  await render();
+}
+
+// ---- First run ----
+
+function welcomeView() {
+  const name = field("Your name", { maxLength: 40, autocomplete: "nickname" });
+  const key = field("Recovery key", { autocomplete: "off", type: "password" });
+  return [
+    h("h1", {}, "GroupMarks"),
+    h("p", {}, "Bookmarks you share with a group. Your own bookmarks are never touched."),
+    form(
+      async () => {
+        const newKey = generateKey();
+        await api("POST", "/register", { name: name.value }, newKey);
+        await signIn(newKey);
+      },
+      h("h2", {}, "Pick the name your group will see"),
+      name,
+      submit("Get started"),
+    ),
+    form(
+      async () => {
+        const existing = key.value.trim();
+        await api("GET", "/overview", undefined, existing);
+        await signIn(existing);
+      },
+      h("h2", {}, "Already use GroupMarks in another browser?"),
+      key,
+      h("button", { type: "submit" }, "Use this key"),
+    ),
+  ];
+}
+
+async function signIn(key) {
+  await setKey(key);
+  screen = "main";
+  await refresh();
+}
+
+// ---- Bookmarks ----
+
+async function mainView() {
+  const group = currentGroup();
+  const header = h(
+    "div",
+    { className: "row spread" },
+    group
+      ? h(
+          "select",
+          {
+            "aria-label": "Group",
+            onchange: (e) => run(null, () => select(Number(e.target.value))),
+          },
+          overview.groups.map((g) => {
+            const unread = g.lists.reduce((sum, l) => sum + l.unread, 0);
+            const label = g.id !== groupId && unread ? `${g.name} (${unread} new)` : g.name;
+            return h("option", { value: g.id, selected: g.id === groupId }, label);
+          }),
+        )
+      : h("h1", {}, "GroupMarks"),
+    btn("Settings", () => show("settings")),
+  );
+  if (!group) {
+    return [header, h("p", {}, "You're not in a group yet."), joinForm(), createGroupForm()];
+  }
+
+  const listBar = h(
+    "div",
+    { className: "lists" },
+    group.lists.map((l) =>
+      h(
+        "button",
+        {
+          type: "button",
+          "aria-pressed": String(l.id === listId),
+          onclick: (e) => run(e.currentTarget, () => select(groupId, l.id)),
+        },
+        l.name,
+        l.unread > 0 && h("span", { className: "count", title: `${l.unread} new` }, String(l.unread)),
+      ),
+    ),
+    btn("+ List", async () => {
+      newList.hidden = false;
+      newList.querySelector("input").focus();
+    }),
+  );
+  const listName = field("New list name", { maxLength: 60 });
+  const newList = form(
+    async () => {
+      const list = await api("POST", `/groups/${groupId}/lists`, { name: listName.value });
+      await select(groupId, list.id);
+    },
+    h("div", { className: "row" }, listName, submit("Add")),
+  );
+  newList.hidden = true;
+
+  const list = group.lists.find((l) => l.id === listId);
+  if (!list) return [header, listBar, newList, h("p", {}, "This group has no lists. Add one to start.")];
+
+  const page = await api("GET", `/lists/${list.id}/bookmarks`);
+  rows.clear();
+  const items = h("ul", { className: "bookmarks" }, page.bookmarks.map(bookmarkItem));
+  if (list.unread) {
+    await api("POST", `/lists/${list.id}/seen`, { at: page.asOf });
+    list.unread = 0; // The number stays visible until the next refresh.
+    setBadge(overview);
+  }
+
+  let last = page.bookmarks.at(-1)?.id;
+  const older = btn("Show older", async () => {
+    const next = await api("GET", `/lists/${list.id}/bookmarks?before=${last}`);
+    items.append(...next.bookmarks.map(bookmarkItem));
+    last = next.bookmarks.at(-1)?.id ?? last;
+    older.hidden = !next.more;
+  });
+  older.hidden = !page.more;
+
+  return [
+    header,
+    listBar,
+    newList,
+    saveForm(list),
+    page.bookmarks.length ? items : h("p", { className: "muted" }, "Nothing here yet. Save the first page."),
+    older,
+    group.isOwner &&
+      h(
+        "div",
+        {},
+        confirmBtn("Delete this list", `Delete "${list.name}" for everyone?`, async () => {
+          await api("DELETE", `/lists/${list.id}`);
+          await select(groupId);
+        }),
+      ),
+  ];
+}
+
+function saveForm(list) {
+  const box = h("div", {});
+  const open = btn(
+    `Save this page to ${list.name}`,
+    async () => {
+      const [tab] = await ext.tabs.query({ active: true, currentWindow: true });
+      const isWeb = /^https?:/.test(tab?.url ?? "");
+      const url = field("Link", { type: "url", value: isWeb ? tab.url : "" });
+      const title = field("Title", { maxLength: 300, required: false, value: isWeb ? tab.title.slice(0, 300) : "" });
+      const note = field("Note (optional)", { maxLength: 1000, required: false });
+      box.replaceChildren(
+        form(
+          async () => {
+            await api("POST", `/lists/${list.id}/bookmarks`, {
+              url: url.value,
+              title: title.value,
+              note: note.value,
+            });
+            await refresh();
+          },
+          h("div", { className: "card stack" }, title, url, note,
+            h("div", { className: "row" }, submit("Save"), btn("Cancel", async () => box.replaceChildren(open)))),
+        ),
+      );
+      note.focus();
+    },
+    "primary",
+  );
+  box.append(open);
+  return box;
+}
+
+// Applies new values to a bookmark and redraws its row, if the row is on screen.
+const rows = new Map();
+function patch(b, values) {
+  Object.assign(b, values);
+  rows.get(b.id)?.(values);
+}
+
+function likeButton(b, onChange) {
+  const names = b.likes.join(", ");
+  return h(
+    "button",
+    {
+      type: "button",
+      className: "pill like",
+      "aria-pressed": String(b.liked),
+      "aria-label": `Thumbs up, ${b.likes.length}${names && `: ${names}`}`,
+      onclick: (e) =>
+        run(e.currentTarget, async () => {
+          onChange(await api(b.liked ? "DELETE" : "POST", `/bookmarks/${b.id}/like`));
+        }),
+    },
+    "👍",
+    b.likes.length > 0 && ` ${b.likes.length}`,
+    h("span", { className: "tip" }, names || "No thumbs up yet"),
+  );
+}
+
+function bookmarkItem(bookmark) {
+  const b = { ...bookmark };
+  const li = h("li", {
+    onclick: (e) => {
+      if (!e.target.closest("a, button")) run(null, () => openDetails(b));
+    },
+  });
+  const draw = () =>
+    li.replaceChildren(
+      h("div", { className: "summary" },
+        h("a", { className: "title", href: b.url, target: "_blank", rel: "noopener noreferrer", title: b.title }, b.title),
+        h("p", { className: "muted" }, `${b.author}, ${when(b.createdAt)}, ${siteOf(b.url)}`)),
+      h("button", {
+        type: "button",
+        className: "pill",
+        title: "Details and comments",
+        "aria-label": `Details and comments, ${b.comments}`,
+        onclick: () => run(null, () => openDetails(b)),
+      }, "💬", b.comments > 0 && ` ${b.comments}`),
+      likeButton(b, (values) => patch(b, values)),
+    );
+  rows.set(b.id, (values) => {
+    Object.assign(b, values);
+    draw();
+  });
+  draw();
+  return li;
+}
+
+// ---- Slide-out details ----
+
+let reloadDetails; // Set while the details are open.
+
+async function openDetails(bookmark) {
+  const b = { ...bookmark };
+  const thread = h("div", { className: "comments" });
+  const heading = h("h2", {}, "Comments");
+  const likes = h("div", { className: "row" });
+
+  function drawLikes() {
+    likes.replaceChildren(
+      likeButton(b, (values) => {
+        patch(b, values);
+        drawLikes();
+      }),
+      h("span", { className: "muted" }, b.likes.length ? b.likes.join(", ") : "No thumbs up yet"),
+    );
+  }
+
+  async function reload() {
+    const comments = await api("GET", `/bookmarks/${b.id}/comments`);
+    thread.replaceChildren(...comments.map(commentItem));
+    thread.hidden = !comments.length;
+    heading.textContent = comments.length ? `Comments (${comments.length})` : "No comments yet";
+    if (b.comments !== comments.length) patch(b, { comments: comments.length });
+  }
+
+  function commentItem(c) {
+    const item = h("div", { className: "comment" });
+    const view = () =>
+      item.replaceChildren(
+        h("p", { className: "body" }, c.body),
+        h("div", { className: "actions muted" },
+          h("span", { title: new Date(c.createdAt).toLocaleString() },
+            `${c.author}, ${when(c.createdAt)}${c.editedAt ? ", edited" : ""}`),
+          ...(c.canEdit ? [btn("Edit", async () => edit(), "link")] : []),
+          ...(c.canDelete
+            ? [confirmBtn("Delete", "Really delete?", async () => {
+                await api("DELETE", `/comments/${c.id}`);
+                await reload();
+              })]
+            : [])),
+      );
+    const edit = () => {
+      const text = commentBox("Edit comment");
+      text.value = c.body;
+      item.replaceChildren(
+        form(
+          async () => {
+            await api("PATCH", `/comments/${c.id}`, { body: text.value });
+            await reload();
+          },
+          text,
+          h("div", { className: "row" }, submit("Save"), btn("Cancel", async () => view())),
+        ),
+      );
+      text.focus();
+    };
+    view();
+    return item;
+  }
+
+  const text = commentBox("Write a comment");
+  drawLikes();
+  await reload();
+  detailsNotice.hidden = true;
+  details.replaceChildren(
+    h("div", { className: "row spread" },
+      h("span", { className: "muted" }, `Added by ${b.author} ${when(b.createdAt)}`),
+      btn("Close", async () => details.close())),
+    detailsNotice,
+    h("div", {},
+      h("a", { className: "full-title", href: b.url, target: "_blank", rel: "noopener noreferrer" }, b.title),
+      h("p", { className: "muted" }, b.url)),
+    likes,
+    ...(b.note ? [h("div", {}, h("h2", {}, "Description"), h("p", { className: "body" }, b.note))] : []),
+    heading,
+    thread,
+    form(
+      async () => {
+        await api("POST", `/bookmarks/${b.id}/comments`, { body: text.value });
+        text.value = "";
+        await reload();
+      },
+      text,
+      h("div", { className: "row" }, submit("Post")),
+    ),
+    ...(b.canDelete
+      ? [h("div", {}, confirmBtn("Delete bookmark", "Delete this for everyone?", async () => {
+          await api("DELETE", `/bookmarks/${b.id}`);
+          details.close();
+          await refresh();
+        }))]
+      : []),
+  );
+  reloadDetails = reload;
+  if (!details.open) details.showModal();
+}
+
+const commentBox = (label) =>
+  h("textarea", { "aria-label": label, placeholder: label, maxLength: 2000, required: true, rows: 2 });
+
+details.addEventListener("close", () => {
+  reloadDetails = undefined;
+  details.replaceChildren();
+});
+// A click on the dialog element itself, not its contents, is a click on the backdrop.
+details.addEventListener("click", (e) => {
+  if (e.target === details && e.offsetX < 0) details.close();
+});
+
+// ---- Groups and settings ----
+
+function joinForm() {
+  const code = field("Invite code", { autocomplete: "off" });
+  return form(
+    async () => {
+      const group = await api("POST", "/join", { code: code.value });
+      screen = "main";
+      await loadOverview();
+      await select(group.id);
+    },
+    h("h2", {}, "Join a group"),
+    h("div", { className: "row" }, code, submit("Join")),
+  );
+}
+
+function createGroupForm() {
+  const name = field("Group name", { maxLength: 60 });
+  return form(
+    async () => {
+      const group = await api("POST", "/groups", { name: name.value });
+      screen = "main";
+      await loadOverview();
+      await select(group.id);
+    },
+    h("h2", {}, "Start a group"),
+    h("div", { className: "row" }, name, submit("Create")),
+  );
+}
+
+function inviteBox(group) {
+  const box = h("div", { className: "stack" });
+  box.append(
+    btn("Invite someone", async () => {
+      const { code, expiresAt } = await api("POST", `/groups/${group.id}/invites`);
+      const until = new Date(expiresAt).toLocaleDateString(undefined, { dateStyle: "medium" });
+      const message =
+        `${overview.user.name} invited you to share bookmarks in "${group.name}" on GroupMarks.\n\n` +
+        `1. Install the GroupMarks browser extension.\n` +
+        `2. Open it and pick a name.\n` +
+        `3. Paste this invite code: ${code}\n\n` +
+        `The code works once and expires on ${until}.`;
+      const mailto =
+        `mailto:?subject=${encodeURIComponent(`Join ${group.name} on GroupMarks`)}` +
+        `&body=${encodeURIComponent(message.replaceAll("\n", "\r\n"))}`;
+      box.replaceChildren(
+        h("code", {}, code),
+        h("p", { className: "muted" }, `Works for one person, until ${until}.`),
+        h("div", { className: "row" },
+          h("a", { href: mailto, target: "_blank" }, "Write email"),
+          copyBtn("Copy message", message)),
+      );
+    }),
+  );
+  return box;
+}
+
+async function settingsView() {
+  const group = currentGroup();
+  const members = group ? await api("GET", `/groups/${group.id}/members`) : [];
+  const key = await getKey();
+  const leave = async (userId) => {
+    await api("DELETE", `/groups/${group.id}/members/${userId}`);
+    await refresh();
+  };
+
+  return [
+    h("div", { className: "row spread" },
+      h("h1", {}, "Settings"),
+      btn("Done", async () => {
+        screen = "main";
+        await refresh();
+      })),
+    group &&
+      h("section", { className: "card stack" },
+        h("h2", {}, group.name),
+        members.map((m) =>
+          h("div", { className: "row spread" },
+            h("span", {}, m.name,
+              h("span", { className: "muted" },
+                [m.isOwner && " owner", m.id === overview.user.id && " you"].filter(Boolean).join(","))),
+            group.isOwner && !m.isOwner &&
+              confirmBtn("Remove", `Remove ${m.name}?`, () => leave(m.id)))),
+        group.isOwner && inviteBox(group),
+        h("div", {},
+          group.isOwner
+            ? confirmBtn("Delete group", `Delete "${group.name}" for everyone?`, async () => {
+                await api("DELETE", `/groups/${group.id}`);
+                await refresh();
+              })
+            : confirmBtn("Leave group", `Leave "${group.name}"?`, () => leave(overview.user.id)))),
+    h("section", { className: "card stack" }, joinForm(), createGroupForm()),
+    h("section", { className: "card stack" },
+      h("h2", {}, `You are ${overview.user.name}`),
+      h("p", { className: "muted" },
+        "Your recovery key signs you in on another browser. Keep it somewhere safe and never share it: ",
+        "anyone who has it can post as you, and it can't be replaced if you lose it."),
+      h("div", { className: "row" }, copyBtn("Copy recovery key", key)),
+      h("div", {},
+        confirmBtn("Sign out of this browser", "Saved your key? Sign out", async () => {
+          await clearKey();
+          await ext.storage.local.remove(["groupId", "listId"]);
+          groupId = listId = undefined;
+          ext.action.setBadgeText({ text: "" });
+          await show("welcome");
+        }))),
+  ];
+}
+
+// ---- Start ----
+
+// Safari has no side panel, so this page opens as a popup, which needs its own width.
+if (!ext.sidePanel && !ext.sidebarAction) document.documentElement.classList.add("popup");
+
+async function start() {
+  if (!(await getKey())) return show("welcome");
+  try {
+    await refresh();
+  } catch (error) {
+    showError(error);
+    app.replaceChildren(
+      btn("Try again", async () => {
+        await start();
+      }),
+      ...(error.status === 401 ? welcomeView() : []),
+    );
+  }
+}
+
+// Pick up other people's changes, unless that would interrupt typing.
+function autoRefresh() {
+  if (document.hidden || screen !== "main" || !overview) return;
+  const typing = [...document.querySelectorAll("input, textarea")].some(
+    (el) => el === document.activeElement || el.value,
+  );
+  if (typing) return;
+  Promise.all([refresh(), reloadDetails?.()]).catch(showError);
+}
+setInterval(autoRefresh, REFRESH_MS);
+document.addEventListener("visibilitychange", autoRefresh);
+
+run(null, start);

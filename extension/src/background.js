@@ -1,0 +1,27 @@
+import { api, ext, getKey, setBadge } from "./api.js";
+
+const ALARM = "check-unread";
+
+async function checkUnread() {
+  if (!(await getKey())) return;
+  try {
+    await setBadge(await api("GET", "/overview"));
+  } catch {
+    // Offline or server down: keep the last badge and try again at the next alarm.
+  }
+}
+
+if (ext.sidePanel) {
+  ext.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+} else if (ext.sidebarAction) {
+  ext.action.onClicked.addListener(() => ext.sidebarAction.toggle());
+} // Safari opens the popup named in its manifest.
+
+ext.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === ALARM) return checkUnread();
+});
+
+ext.alarms.get(ALARM).then((alarm) => {
+  if (!alarm) ext.alarms.create(ALARM, { periodInMinutes: 5 });
+});
+checkUnread();

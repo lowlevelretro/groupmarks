@@ -1,0 +1,19 @@
+{
+  "name": "groupmarks",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "npm run db:local && wrangler dev --config server/wrangler.jsonc --port 8787",
+    "db:local": "wrangler d1 migrations apply groupmarks --local --config server/wrangler.jsonc",
+    "db:remote": "wrangler d1 migrations apply groupmarks --remote --config server/wrangler.jsonc",
+    "deploy": "npm run db:remote && wrangler deploy --config server/wrangler.jsonc",
+    "build": "node scripts/build.js",
+    "build:safari": "npm run build && node scripts/build-safari.js",
+    "lint:firefox": "web-ext lint --source-dir dist/firefox",
+    "test": "node --test server/test/api.test.js"
+  },
+  "devDependencies": {
+    "web-ext": "^10.10.0",
+    "wrangler": "^4.177.0"
+  }
+}

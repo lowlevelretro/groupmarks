@@ -1,0 +1,496 @@
+const DAY = 24 * 60 * 60 * 1000;
+const INVITE_LIFETIME = 7 * DAY;
+const PAGE_SIZE = 50;
+const MAX_BODY = 32 * 1024;
+
+// Any origin may call the API: access depends only on the bearer key, never on cookies.
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type",
+  "Access-Control-Max-Age": "86400",
+};
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const json = (data, status = 200) =>
+  Response.json(data, { status, headers: { ...CORS, "Cache-Control": "no-store" } });
+
+async function sha256(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function text(value, label, max, required = true) {
+  const s = typeof value === "string" ? value.trim() : "";
+  if (required && !s) throw new HttpError(400, `${label} is required.`);
+  if (s.length > max) throw new HttpError(400, `${label} is too long (${max} characters at most).`);
+  return s;
+}
+
+function webUrl(value) {
+  const s = text(value, "Link", 4000);
+  let url;
+  try {
+    url = new URL(s);
+  } catch {
+    throw new HttpError(400, "That isn't a valid link.");
+  }
+  // Blocks javascript:, data:, file: and browser-internal pages.
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new HttpError(400, "Only web pages (http or https) can be saved.");
+  }
+  return url.href;
+}
+
+async function readBody(request) {
+  const raw = await request.text();
+  if (raw.length > MAX_BODY) throw new HttpError(413, "Request is too large.");
+  try {
+    const body = JSON.parse(raw || "{}");
+    if (body && typeof body === "object") return body;
+  } catch {}
+  throw new HttpError(400, "Request body must be JSON.");
+}
+
+async function keyHash(request) {
+  const match = /^Bearer (gm_[A-Za-z0-9_-]{43})$/.exec(request.headers.get("Authorization") ?? "");
+  if (!match) throw new HttpError(401, "Missing or malformed key.");
+  return sha256(match[1]);
+}
+
+const findUser = (db, hash) =>
+  db.prepare("SELECT id, name FROM users WHERE key_hash = ?").bind(hash).first();
+
+async function limit(env, request) {
+  const { success } = await env.JOIN_LIMIT.limit({
+    key: request.headers.get("CF-Connecting-IP") ?? "local",
+  });
+  if (!success) throw new HttpError(429, "Too many attempts. Wait a minute and try again.");
+}
+
+// Each lookup joins through members, so a non-member gets the same 404 as a missing record.
+async function getGroup({ db, user }, id) {
+  const group = await db
+    .prepare(
+      `SELECT g.id, g.name, g.owner_id FROM groups g
+       JOIN members m ON m.group_id = g.id AND m.user_id = ? WHERE g.id = ?`,
+    )
+    .bind(user.id, id)
+    .first();
+  if (!group) throw new HttpError(404, "Group not found.");
+  return group;
+}
+
+async function getOwnedGroup(ctx, id) {
+  const group = await getGroup(ctx, id);
+  if (group.owner_id !== ctx.user.id) throw new HttpError(403, "Only the group owner can do that.");
+  return group;
+}
+
+async function getList({ db, user }, id) {
+  const list = await db
+    .prepare(
+      `SELECT l.id, l.name, l.group_id, g.owner_id FROM lists l
+       JOIN groups g ON g.id = l.group_id
+       JOIN members m ON m.group_id = g.id AND m.user_id = ? WHERE l.id = ?`,
+    )
+    .bind(user.id, id)
+    .first();
+  if (!list) throw new HttpError(404, "List not found.");
+  return list;
+}
+
+async function getBookmark({ db, user }, id) {
+  const bookmark = await db
+    .prepare(
+      `SELECT b.id, b.user_id, g.owner_id FROM bookmarks b
+       JOIN lists l ON l.id = b.list_id
+       JOIN groups g ON g.id = l.group_id
+       JOIN members m ON m.group_id = g.id AND m.user_id = ? WHERE b.id = ?`,
+    )
+    .bind(user.id, id)
+    .first();
+  if (!bookmark) throw new HttpError(404, "Bookmark not found.");
+  return bookmark;
+}
+
+async function register({ env, db, request, body }) {
+  await limit(env, request);
+  const hash = await keyHash(request);
+  const name = text(body.name, "Name", 40);
+  await db
+    .prepare("INSERT INTO users (key_hash, name, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
+    .bind(hash, name, Date.now())
+    .run();
+  return findUser(db, hash);
+}
+
+// Everything the panel needs to draw its menus, with unread counts per list.
+async function overview({ db, user }) {
+  const [groups, lists] = await db.batch([
+    db
+      .prepare(
+        `SELECT g.id, g.name, g.owner_id = ?1 AS is_owner FROM groups g
+         JOIN members m ON m.group_id = g.id WHERE m.user_id = ?1 ORDER BY g.id`,
+      )
+      .bind(user.id),
+    db
+      .prepare(
+        `SELECT l.id, l.group_id, l.name,
+           (SELECT COUNT(*) FROM bookmarks b WHERE b.list_id = l.id AND b.user_id != ?1
+              AND b.created_at > COALESCE(s.seen_at, m.joined_at)) +
+           (SELECT COUNT(*) FROM comments c JOIN bookmarks b ON b.id = c.bookmark_id
+              WHERE b.list_id = l.id AND c.user_id != ?1
+              AND c.created_at > COALESCE(s.seen_at, m.joined_at)) AS unread
+         FROM lists l
+         JOIN members m ON m.group_id = l.group_id AND m.user_id = ?1
+         LEFT JOIN list_seen s ON s.list_id = l.id AND s.user_id = ?1
+         ORDER BY l.id`,
+      )
+      .bind(user.id),
+  ]);
+  return {
+    user,
+    groups: groups.results.map((g) => ({
+      id: g.id,
+      name: g.name,
+      isOwner: !!g.is_owner,
+      lists: lists.results
+        .filter((l) => l.group_id === g.id)
+        .map(({ id, name, unread }) => ({ id, name, unread })),
+    })),
+  };
+}
+
+async function createGroup({ db, user, body }) {
+  const name = text(body.name, "Group name", 60);
+  const now = Date.now();
+  const group = await db
+    .prepare("INSERT INTO groups (name, owner_id, created_at) VALUES (?, ?, ?) RETURNING id, name")
+    .bind(name, user.id, now)
+    .first();
+  await db.batch([
+    db.prepare("INSERT INTO members VALUES (?, ?, ?)").bind(group.id, user.id, now),
+    db
+      .prepare("INSERT INTO lists (group_id, name, created_at) VALUES (?, 'General', ?)")
+      .bind(group.id, now),
+  ]);
+  return group;
+}
+
+async function deleteGroup(ctx, id) {
+  await getOwnedGroup(ctx, id);
+  await ctx.db.prepare("DELETE FROM groups WHERE id = ?").bind(id).run();
+  return { ok: true };
+}
+
+async function listMembers(ctx, id) {
+  const group = await getGroup(ctx, id);
+  const { results } = await ctx.db
+    .prepare(
+      `SELECT u.id, u.name FROM members m JOIN users u ON u.id = m.user_id
+       WHERE m.group_id = ? ORDER BY m.joined_at, u.id`,
+    )
+    .bind(id)
+    .all();
+  return results.map((u) => ({ ...u, isOwner: u.id === group.owner_id }));
+}
+
+async function removeMember(ctx, id, userId) {
+  const group = await getGroup(ctx, id);
+  if (userId !== ctx.user.id && group.owner_id !== ctx.user.id) {
+    throw new HttpError(403, "Only the group owner can remove people.");
+  }
+  if (userId === group.owner_id) {
+    throw new HttpError(400, "The owner can't leave. Delete the group instead.");
+  }
+  await ctx.db
+    .prepare("DELETE FROM members WHERE group_id = ? AND user_id = ?")
+    .bind(id, userId)
+    .run();
+  return { ok: true };
+}
+
+async function createInvite(ctx, id) {
+  await getOwnedGroup(ctx, id);
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const code = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const now = Date.now();
+  const expiresAt = now + INVITE_LIFETIME;
+  await ctx.db.batch([
+    ctx.db.prepare("DELETE FROM invites WHERE expires_at < ?").bind(now),
+    ctx.db
+      .prepare("INSERT INTO invites (code_hash, group_id, expires_at) VALUES (?, ?, ?)")
+      .bind(await sha256(code), id, expiresAt),
+  ]);
+  return { code, expiresAt };
+}
+
+async function join({ env, db, user, request, body }) {
+  await limit(env, request);
+  const hash = await sha256(text(body.code, "Invite code", 100).toLowerCase());
+  const now = Date.now();
+  const group = await db
+    .prepare(
+      `SELECT g.id, g.name, m.user_id AS member FROM invites i JOIN groups g ON g.id = i.group_id
+       LEFT JOIN members m ON m.group_id = g.id AND m.user_id = ?
+       WHERE i.code_hash = ? AND i.claim IS NULL AND i.expires_at > ?`,
+    )
+    .bind(user.id, hash, now)
+    .first();
+  if (!group) throw new HttpError(404, "That invite is wrong, expired, or already used.");
+  const result = { id: group.id, name: group.name };
+  if (group.member) return result; // Already in: leave the code for someone else.
+
+  // Claim and join in one transaction. If two people race, only one claim matches.
+  const claim = crypto.randomUUID();
+  const [, joined] = await db.batch([
+    db
+      .prepare("UPDATE invites SET claim = ? WHERE code_hash = ? AND claim IS NULL AND expires_at > ?")
+      .bind(claim, hash, now),
+    db
+      .prepare(
+        "INSERT OR IGNORE INTO members SELECT group_id, ?, ? FROM invites WHERE code_hash = ? AND claim = ?",
+      )
+      .bind(user.id, now, hash, claim),
+  ]);
+  if (!joined.meta.changes) throw new HttpError(404, "That invite was already used.");
+  return result;
+}
+
+async function createList(ctx, groupId) {
+  await getGroup(ctx, groupId);
+  return ctx.db
+    .prepare("INSERT INTO lists (group_id, name, created_at) VALUES (?, ?, ?) RETURNING id, name")
+    .bind(groupId, text(ctx.body.name, "List name", 60), Date.now())
+    .first();
+}
+
+async function deleteList(ctx, id) {
+  const list = await getList(ctx, id);
+  if (list.owner_id !== ctx.user.id) throw new HttpError(403, "Only the group owner can delete lists.");
+  await ctx.db.prepare("DELETE FROM lists WHERE id = ?").bind(id).run();
+  return { ok: true };
+}
+
+const commentView = (ctx, c, ownerId) => ({
+  id: c.id,
+  body: c.body,
+  createdAt: c.created_at,
+  author: c.author,
+  editedAt: c.edited_at,
+  canEdit: c.user_id === ctx.user.id,
+  canDelete: c.user_id === ctx.user.id || ownerId === ctx.user.id,
+});
+
+// Returns a lookup from bookmark id to who liked it, earliest first.
+async function likesFor({ db, user }, bookmarkIds) {
+  const { results } = await db
+    .prepare(
+      `SELECT k.bookmark_id, k.user_id, u.name FROM likes k JOIN users u ON u.id = k.user_id
+       WHERE k.bookmark_id IN (SELECT value FROM json_each(?)) ORDER BY k.created_at, u.id`,
+    )
+    .bind(JSON.stringify(bookmarkIds))
+    .all();
+  return (id) => {
+    const mine = results.filter((k) => k.bookmark_id === id);
+    return { likes: mine.map((k) => k.name), liked: mine.some((k) => k.user_id === user.id) };
+  };
+}
+
+async function like(ctx, id) {
+  await getBookmark(ctx, id);
+  await ctx.db
+    .prepare("INSERT OR IGNORE INTO likes VALUES (?, ?, ?)")
+    .bind(id, ctx.user.id, Date.now())
+    .run();
+  return (await likesFor(ctx, [id]))(id);
+}
+
+async function unlike(ctx, id) {
+  await getBookmark(ctx, id);
+  await ctx.db
+    .prepare("DELETE FROM likes WHERE bookmark_id = ? AND user_id = ?")
+    .bind(id, ctx.user.id)
+    .run();
+  return (await likesFor(ctx, [id]))(id);
+}
+
+async function listBookmarks(ctx, id) {
+  const list = await getList(ctx, id);
+  const before = Number(ctx.url.searchParams.get("before")) || Number.MAX_SAFE_INTEGER;
+  const now = Date.now();
+  const { results } = await ctx.db
+    .prepare(
+      `SELECT b.id, b.url, b.title, b.note, b.created_at, b.user_id, u.name AS author,
+         (SELECT COUNT(*) FROM comments c WHERE c.bookmark_id = b.id) AS comments
+       FROM bookmarks b JOIN users u ON u.id = b.user_id
+       WHERE b.list_id = ? AND b.id < ? ORDER BY b.id DESC LIMIT ?`,
+    )
+    .bind(id, before, PAGE_SIZE + 1)
+    .all();
+  const page = results.slice(0, PAGE_SIZE);
+  const likes = await likesFor(ctx, page.map((b) => b.id));
+  return {
+    // The panel sends this back to mark the list as read up to what it has actually shown.
+    asOf: now,
+    more: results.length > PAGE_SIZE,
+    bookmarks: page.map((b) => ({
+      id: b.id,
+      url: b.url,
+      title: b.title,
+      note: b.note,
+      createdAt: b.created_at,
+      author: b.author,
+      comments: b.comments,
+      ...likes(b.id),
+      canDelete: b.user_id === ctx.user.id || list.owner_id === ctx.user.id,
+    })),
+  };
+}
+
+async function markSeen(ctx, id) {
+  await getList(ctx, id);
+  const at = Math.min(Number(ctx.body.at) || 0, Date.now());
+  await ctx.db
+    .prepare(
+      `INSERT INTO list_seen (list_id, user_id, seen_at) VALUES (?, ?, ?)
+       ON CONFLICT DO UPDATE SET seen_at = MAX(seen_at, excluded.seen_at)`,
+    )
+    .bind(id, ctx.user.id, at)
+    .run();
+  return { ok: true };
+}
+
+async function addBookmark(ctx, listId) {
+  await getList(ctx, listId);
+  const url = webUrl(ctx.body.url);
+  const title = text(ctx.body.title, "Title", 300, false) || url.slice(0, 300);
+  const note = text(ctx.body.note, "Note", 1000, false);
+  return ctx.db
+    .prepare(
+      `INSERT INTO bookmarks (list_id, user_id, url, title, note, created_at)
+       VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
+    )
+    .bind(listId, ctx.user.id, url, title, note, Date.now())
+    .first();
+}
+
+async function deleteBookmark(ctx, id) {
+  const bookmark = await getBookmark(ctx, id);
+  if (bookmark.user_id !== ctx.user.id && bookmark.owner_id !== ctx.user.id) {
+    throw new HttpError(403, "Only the person who added this, or the group owner, can delete it.");
+  }
+  await ctx.db.prepare("DELETE FROM bookmarks WHERE id = ?").bind(id).run();
+  return { ok: true };
+}
+
+async function listComments(ctx, bookmarkId) {
+  const bookmark = await getBookmark(ctx, bookmarkId);
+  const { results } = await ctx.db
+    .prepare(
+      `SELECT c.id, c.body, c.created_at, c.edited_at, c.user_id, u.name AS author FROM comments c
+       JOIN users u ON u.id = c.user_id WHERE c.bookmark_id = ? ORDER BY c.id`,
+    )
+    .bind(bookmarkId)
+    .all();
+  return results.map((c) => commentView(ctx, c, bookmark.owner_id));
+}
+
+async function addComment(ctx, bookmarkId) {
+  await getBookmark(ctx, bookmarkId);
+  return ctx.db
+    .prepare(
+      "INSERT INTO comments (bookmark_id, user_id, body, created_at) VALUES (?, ?, ?, ?) RETURNING id",
+    )
+    .bind(bookmarkId, ctx.user.id, text(ctx.body.body, "Comment", 2000), Date.now())
+    .first();
+}
+
+async function findComment(ctx, id) {
+  const comment = await ctx.db
+    .prepare("SELECT bookmark_id, user_id FROM comments WHERE id = ?")
+    .bind(id)
+    .first();
+  if (!comment) throw new HttpError(404, "Comment not found.");
+  const bookmark = await getBookmark(ctx, comment.bookmark_id);
+  return { ...comment, owner_id: bookmark.owner_id };
+}
+
+async function editComment(ctx, id) {
+  const comment = await findComment(ctx, id);
+  if (comment.user_id !== ctx.user.id) {
+    throw new HttpError(403, "Only the author can edit a comment.");
+  }
+  await ctx.db
+    .prepare("UPDATE comments SET body = ?, edited_at = ? WHERE id = ?")
+    .bind(text(ctx.body.body, "Comment", 2000), Date.now(), id)
+    .run();
+  return { ok: true };
+}
+
+async function deleteComment(ctx, id) {
+  const comment = await findComment(ctx, id);
+  if (comment.user_id !== ctx.user.id && comment.owner_id !== ctx.user.id) {
+    throw new HttpError(403, "Only the author, or the group owner, can delete a comment.");
+  }
+  await ctx.db.prepare("DELETE FROM comments WHERE id = ?").bind(id).run();
+  return { ok: true };
+}
+
+const routes = [
+  ["GET", /^\/api\/overview$/, overview],
+  ["POST", /^\/api\/join$/, join],
+  ["POST", /^\/api\/groups$/, createGroup],
+  ["DELETE", /^\/api\/groups\/(\d+)$/, deleteGroup],
+  ["GET", /^\/api\/groups\/(\d+)\/members$/, listMembers],
+  ["DELETE", /^\/api\/groups\/(\d+)\/members\/(\d+)$/, removeMember],
+  ["POST", /^\/api\/groups\/(\d+)\/invites$/, createInvite],
+  ["POST", /^\/api\/groups\/(\d+)\/lists$/, createList],
+  ["DELETE", /^\/api\/lists\/(\d+)$/, deleteList],
+  ["GET", /^\/api\/lists\/(\d+)\/bookmarks$/, listBookmarks],
+  ["POST", /^\/api\/lists\/(\d+)\/bookmarks$/, addBookmark],
+  ["POST", /^\/api\/lists\/(\d+)\/seen$/, markSeen],
+  ["DELETE", /^\/api\/bookmarks\/(\d+)$/, deleteBookmark],
+  ["POST", /^\/api\/bookmarks\/(\d+)\/like$/, like],
+  ["DELETE", /^\/api\/bookmarks\/(\d+)\/like$/, unlike],
+  ["GET", /^\/api\/bookmarks\/(\d+)\/comments$/, listComments],
+  ["POST", /^\/api\/bookmarks\/(\d+)\/comments$/, addComment],
+  ["PATCH", /^\/api\/comments\/(\d+)$/, editComment],
+  ["DELETE", /^\/api\/comments\/(\d+)$/, deleteComment],
+];
+
+async function handle(request, env) {
+  const url = new URL(request.url);
+  const ctx = { env, db: env.DB, request, url, body: {} };
+  if (request.method === "POST" || request.method === "PATCH") ctx.body = await readBody(request);
+  if (request.method === "POST" && url.pathname === "/api/register") return register(ctx);
+
+  for (const [method, pattern, handler] of routes) {
+    const match = method === request.method && pattern.exec(url.pathname);
+    if (!match) continue;
+    ctx.user = await findUser(ctx.db, await keyHash(request));
+    if (!ctx.user) throw new HttpError(401, "This key isn't recognised.");
+    return handler(ctx, ...match.slice(1).map(Number));
+  }
+  throw new HttpError(404, "Not found.");
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+    try {
+      return json(await handle(request, env));
+    } catch (error) {
+      if (error instanceof HttpError) return json({ error: error.message }, error.status);
+      console.error(error);
+      return json({ error: "Something went wrong on the server." }, 500);
+    }
+  },
+};
