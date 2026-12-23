@@ -19,6 +19,17 @@ if (ext.sidePanel) {
   ext.action.onClicked.addListener(() => ext.sidebarAction.toggle());
 } // Safari opens the popup named in its manifest.
 
+// Sent when someone opens a link. The panel can't do this itself, because Safari closes the
+// popup, and any request it had started, as soon as the new tab appears.
+ext.runtime.onMessage.addListener((message, _sender, respond) => {
+  if (!Number.isInteger(message?.opened)) return;
+  api("POST", `/bookmarks/${message.opened}/open`).then(
+    () => respond(true),
+    () => respond(false),
+  );
+  return true; // Keeps the background page alive until the request finishes.
+});
+
 ext.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM) return checkUnread();
 });

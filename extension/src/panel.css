@@ -25,6 +25,8 @@ h2 { font-size: 14px; margin: 0; }
 p { margin: 0; }
 ul { margin: 0; padding-left: 20px; }
 .muted { color: var(--muted); font-size: 12px; }
+.update { padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.update a { color: var(--accent); }
 .notice { padding: 8px 12px; color: var(--alert); border-bottom: 1px solid var(--line); }
 
 input, select, textarea, button { font: inherit; color: inherit; border-radius: 6px; }
@@ -74,7 +76,17 @@ form, .stack { display: grid; gap: 8px; }
 }
 .bookmarks > li:hover { background: var(--raised); }
 .summary { flex: 1; min-width: 0; line-height: 1.35; }
-.summary > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.summary > p, .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.headline { display: flex; align-items: center; gap: 6px; }
+.new {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 11px;
+  font-weight: 600;
+}
 .title { display: block; width: fit-content; max-width: 100%; }
 .title, .full-title { font-weight: 700; color: var(--ink); text-decoration: none; }
 .full-title { font-size: 16px; }

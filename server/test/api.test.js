@@ -167,6 +167,65 @@ test("archiving hides a link and its unread count for one person only, and can b
   assert.equal(has(await page(bob)), true);
 });
 
+test("a link is new for each person until they open it", async () => {
+  const fresh = await ok(ann.key, "POST", `/groups/${group.id}/lists`, { name: "Fresh" });
+  const ids = [];
+  for (const n of [1, 2, 3]) {
+    ids.push((await ok(ann.key, "POST", `/lists/${fresh.id}/bookmarks`, { url: `https://n.test/${n}` })).id);
+  }
+  const newLinks = async (p) =>
+    (await ok(p.key, "GET", "/overview")).groups[0].lists.find((l) => l.id === fresh.id).newLinks;
+  const page = () => ok(bob.key, "GET", `/lists/${fresh.id}/bookmarks`);
+  assert.deepEqual([await newLinks(ann), await newLinks(bob)], [0, 3]); // Not new to whoever saved it.
+
+  await ok(bob.key, "POST", `/lists/${fresh.id}/seen`, { at: Date.now() });
+  assert.equal(await newLinks(bob), 3); // Looking at the list isn't opening the links.
+  await ok(bob.key, "POST", `/bookmarks/${ids[0]}/open`);
+  await ok(bob.key, "POST", `/bookmarks/${ids[0]}/open`);
+  assert.equal(await newLinks(bob), 2);
+  assert.deepEqual((await page()).bookmarks.map((b) => b.isNew), [true, true, false]);
+
+  await ok(bob.key, "POST", `/bookmarks/${ids[1]}/archive`);
+  assert.deepEqual([await newLinks(bob), (await page()).total], [1, 2]);
+  await ok(bob.key, "POST", `/lists/${fresh.id}/open-all`);
+  assert.equal(await newLinks(bob), 0);
+  await ok(ann.key, "DELETE", `/lists/${fresh.id}`);
+});
+
+test("groups are renamed by their owner, and lists by their maker or the owner", async () => {
+  const bobs = await ok(bob.key, "POST", `/groups/${group.id}/lists`, { name: "Bob's" });
+  const lists = async (p) => (await ok(p.key, "GET", "/overview")).groups[0].lists;
+  assert.deepEqual((await lists(bob)).map((l) => l.canRename), [false, true]);
+  assert.deepEqual((await lists(ann)).map((l) => l.canRename), [true, true]);
+
+  await ok(bob.key, "PATCH", `/lists/${bobs.id}`, { name: "  Bob's picks " });
+  assert.equal((await lists(ann))[1].name, "Bob's picks");
+  await ok(ann.key, "PATCH", `/lists/${bobs.id}`, { name: "Picks" });
+  await fails(403, bob.key, "PATCH", `/lists/${list.id}`, { name: "Mine now" });
+  await fails(403, bob.key, "PATCH", `/groups/${group.id}`, { name: "Mine now" });
+  await fails(400, ann.key, "PATCH", `/groups/${group.id}`, { name: " " });
+
+  await ok(ann.key, "PATCH", `/groups/${group.id}`, { name: "Renamed" });
+  assert.equal((await ok(bob.key, "GET", "/overview")).groups[0].name, "Renamed");
+  await ok(ann.key, "PATCH", `/groups/${group.id}`, { name: "Team" });
+  await ok(ann.key, "DELETE", `/lists/${bobs.id}`);
+});
+
+test("changing your name changes it on everything you've added, and nobody else's", async () => {
+  const { id } = await ok(bob.key, "POST", `/lists/${list.id}/bookmarks`, { url: "https://name.test" });
+  const { name: before } = (await ok(bob.key, "GET", "/overview")).user;
+  await ok(bob.key, "PATCH", "/account", { name: " Robert " });
+  await fails(400, bob.key, "PATCH", "/account", { name: "" });
+  await fails(400, bob.key, "PATCH", "/account", { name: "x".repeat(41) });
+  await fails(401, newKey(), "PATCH", "/account", { name: "Nobody" });
+  const { bookmarks } = await ok(ann.key, "GET", `/lists/${list.id}/bookmarks`);
+  assert.equal(bookmarks.find((b) => b.id === id).author, "Robert");
+  const members = await ok(ann.key, "GET", `/groups/${group.id}/members`);
+  assert.deepEqual(members.map((m) => m.name), ["Ann", "Robert"]);
+  await ok(bob.key, "PATCH", "/account", { name: before });
+  await ok(bob.key, "DELETE", `/bookmarks/${id}`);
+});
+
 test("only web links are accepted", async () => {
   for (const url of ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "nope"]) {
     await fails(400, ann.key, "POST", `/lists/${list.id}/bookmarks`, { url });
@@ -178,6 +237,8 @@ test("outsiders can't read or change anything", async () => {
   const comment = await ok(ann.key, "POST", `/bookmarks/${id}/comments`, { body: "hi" });
   for (const [method, path, body] of [
     ["GET", `/groups/${group.id}/members`],
+    ["PATCH", `/groups/${group.id}`, { name: "x" }],
+    ["PATCH", `/lists/${list.id}`, { name: "x" }],
     ["DELETE", `/groups/${group.id}`],
     ["DELETE", `/groups/${group.id}/members/${bob.id}`],
     ["POST", `/groups/${group.id}/invites`],
@@ -192,6 +253,8 @@ test("outsiders can't read or change anything", async () => {
     ["POST", `/bookmarks/${id}/like`],
     ["DELETE", `/bookmarks/${id}/like`],
     ["POST", `/bookmarks/${id}/archive`],
+    ["POST", `/bookmarks/${id}/open`],
+    ["POST", `/lists/${list.id}/open-all`],
     ["DELETE", `/bookmarks/${id}/archive`],
     ["PATCH", `/comments/${comment.id}`, { body: "x" }],
     ["DELETE", `/comments/${comment.id}`],

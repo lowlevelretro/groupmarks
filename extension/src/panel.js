@@ -16,6 +16,7 @@ import {
   setAlertBadge,
   setBadge,
 } from "./api.js";
+import { DOWNLOAD_PAGE, findUpdate } from "./update.js";
 
 const app = document.getElementById("app");
 const notice = document.getElementById("notice");
@@ -27,6 +28,7 @@ let overview;
 let groupId;
 let listId;
 let showArchived = false;
+let oldestLoaded; // Id of the last link loaded by scrolling, so a refresh can load as far again.
 let screen = "main"; // "welcome", "server", "reconnect", "main" or "settings"
 
 // ---- Helpers ----
@@ -81,6 +83,27 @@ function confirmBtn(label, question, action) {
     await action();
   }, "link danger");
   return button;
+}
+
+// A link that turns into a name field, for renaming something in place.
+function renameBox(label, current, rename, maxLength = 60) {
+  const box = h("div", {});
+  const open = btn(label, async () => {
+    const name = field("New name", { maxLength, value: current });
+    box.replaceChildren(
+      form(
+        async () => {
+          await rename(name.value);
+          await refresh();
+        },
+        h("div", { className: "row" }, name, submit("Save"),
+          btn("Cancel", async () => box.replaceChildren(open))),
+      ),
+    );
+    name.select();
+  }, "link");
+  box.append(open);
+  return box;
 }
 
 function form(action, ...children) {
@@ -155,6 +178,7 @@ async function refresh() {
 async function select(newGroupId, newListId) {
   groupId = newGroupId;
   showArchived = false;
+  oldestLoaded = undefined;
   listId = newListId ?? overview.groups.find((g) => g.id === groupId)?.lists[0]?.id;
   await ext.storage.local.set({ groupId, listId });
   await refresh();
@@ -298,8 +322,8 @@ async function mainView() {
             onchange: (e) => run(null, () => select(Number(e.target.value))),
           },
           overview.groups.map((g) => {
-            const unread = g.lists.reduce((sum, l) => sum + l.unread, 0);
-            const label = g.id !== groupId && unread ? `${g.name} (${unread} new)` : g.name;
+            const fresh = g.lists.reduce((sum, l) => sum + (l.newLinks ?? 0), 0);
+            const label = g.id !== groupId && fresh ? `${g.name} (${fresh} new)` : g.name;
             return h("option", { value: g.id, selected: g.id === groupId }, label);
           }),
         )
@@ -310,6 +334,8 @@ async function mainView() {
     return [header, h("p", {}, "You're not in a group yet."), joinForm(), createGroupForm()];
   }
 
+  const list = group.lists.find((l) => l.id === listId);
+  let newCount = countTag(list?.newLinks);
   const listBar = h(
     "div",
     { className: "lists" },
@@ -322,7 +348,9 @@ async function mainView() {
           onclick: (e) => run(e.currentTarget, () => select(groupId, l.id)),
         },
         l.name,
-        l.unread > 0 && h("span", { className: "count", title: `${l.unread} new` }, String(l.unread)),
+        l === list ? newCount : countTag(l.newLinks),
+        l.newComments > 0 &&
+          h("span", { className: "count", title: `${count(l.newComments, "new comment")}` }, `💬${l.newComments}`),
       ),
     ),
     btn("+ List", async () => {
@@ -340,27 +368,60 @@ async function mainView() {
   );
   newList.hidden = true;
 
-  const list = group.lists.find((l) => l.id === listId);
   if (!list) return [header, listBar, newList, h("p", {}, "This group has no lists. Add one to start.")];
 
   const path = `/lists/${list.id}/bookmarks?${showArchived ? "archived=1&" : ""}`;
   const page = await api("GET", path);
   rows.clear();
-  const items = h("ul", { className: "bookmarks" }, page.bookmarks.map(bookmarkItem));
+  const summary = h("span", {});
+  // Called when a link is opened, so the counts drop without waiting for a refresh.
+  const onOpened = () => {
+    list.newLinks = Math.max(0, list.newLinks - 1);
+    newCount.replaceWith((newCount = countTag(list.newLinks)));
+    drawSummary();
+  };
+  const drawSummary = () => {
+    summary.textContent = [
+      page.total !== undefined && count(page.total, "link"),
+      list.newLinks > 0 && `${list.newLinks} new`,
+    ].filter(Boolean).join(", ");
+    markAll.hidden = !list.newLinks;
+  };
+  const markAll = confirmBtn("Mark all as opened", "Mark every link as opened?", async () => {
+    await api("POST", `/lists/${list.id}/open-all`);
+    await refresh();
+  });
+  markAll.classList.remove("danger");
+  drawSummary();
+  const items = h("ul", { className: "bookmarks" }, page.bookmarks.map((b) => bookmarkItem(b, onOpened)));
   if (list.unread && !showArchived) {
     await api("POST", `/lists/${list.id}/seen`, { at: page.asOf });
     list.unread = 0; // The number stays visible until the next refresh.
     setBadge(overview);
   }
 
+  // Loads the next page when the end of the list scrolls into view. It stays a real button, so
+  // it can also be pressed, for example to try again after an error.
   let last = page.bookmarks.at(-1)?.id;
-  const older = btn("Show older", async () => {
+  let more = page.more;
+  const loadNext = async () => {
     const next = await api("GET", `${path}before=${last}`);
-    items.append(...next.bookmarks.map(bookmarkItem));
+    items.append(...next.bookmarks.map((b) => bookmarkItem(b, onOpened)));
     last = next.bookmarks.at(-1)?.id ?? last;
-    older.hidden = !next.more;
+    more = next.more;
+    older.hidden = !more;
+  };
+  const older = btn("Show more", async () => {
+    await loadNext();
+    oldestLoaded = last;
+    // Observing again reports the button's position, in case it is still in view.
+    endWatcher.unobserve(older);
+    endWatcher.observe(older);
   });
-  older.hidden = !page.more;
+  older.hidden = !more;
+  while (more && oldestLoaded && last > oldestLoaded) await loadNext();
+  endWatcher.disconnect();
+  endWatcher.observe(older);
 
   return [
     header,
@@ -369,14 +430,19 @@ async function mainView() {
     showArchived
       ? h("p", { className: "muted" }, "Links you archived. Only you stopped seeing them.")
       : saveForm(list),
+    !showArchived && page.bookmarks.length > 0 &&
+      h("div", { className: "row spread muted" }, summary, markAll),
     page.bookmarks.length ? items : h("p", { className: "muted" },
           showArchived || page.archivedCount ? "Nothing here." : "Nothing here yet. Save the first page."),
     older,
     (showArchived || page.archivedCount > 0) &&
       h("div", {}, btn(showArchived ? "Back to list" : `Archived (${page.archivedCount})`, async () => {
         showArchived = !showArchived;
+        oldestLoaded = undefined;
         await render();
       }, "link")),
+    list.canRename && !showArchived &&
+      renameBox("Rename this list", list.name, (name) => api("PATCH", `/lists/${list.id}`, { name })),
     group.isOwner && !showArchived &&
       h(
         "div",
@@ -388,6 +454,17 @@ async function mainView() {
       ),
   ];
 }
+
+const endWatcher = new IntersectionObserver(
+  (entries) => {
+    const end = entries.at(-1);
+    if (end.isIntersecting && !end.target.disabled) end.target.click();
+  },
+  { rootMargin: "300px" },
+);
+
+const countTag = (n) =>
+  h("span", { className: "count", hidden: !n, title: `${n} not opened yet` }, String(n ?? ""));
 
 function saveForm(list) {
   const box = h("div", {});
@@ -448,7 +525,17 @@ function likeButton(b, onChange) {
   );
 }
 
-function bookmarkItem(bookmark) {
+// Spread onto a link to a bookmark. Covers normal, keyboard and middle clicks.
+function opens(b) {
+  const opened = (e) => {
+    if (!b.isNew || (e.type === "auxclick" && e.button !== 1)) return;
+    ext.runtime.sendMessage({ opened: b.id });
+    patch(b, { isNew: false });
+  };
+  return { href: b.url, target: "_blank", rel: "noopener noreferrer", onclick: opened, onauxclick: opened };
+}
+
+function bookmarkItem(bookmark, onOpened) {
   const b = { ...bookmark };
   const li = h("li", {
     onclick: (e) => {
@@ -458,7 +545,9 @@ function bookmarkItem(bookmark) {
   const draw = () =>
     li.replaceChildren(
       h("div", { className: "summary" },
-        h("a", { className: "title", href: b.url, target: "_blank", rel: "noopener noreferrer", title: b.title }, b.title),
+        h("div", { className: "headline" },
+          b.isNew && h("span", { className: "new" }, "New"),
+          h("a", { className: "title", title: b.title, ...opens(b) }, b.title)),
         h("p", { className: "muted" },
           h("span", { title: new Date(b.createdAt).toLocaleString() }, `Added ${dateOf(b.createdAt)}`),
           ` by ${b.author}, ${siteOf(b.url)}`)),
@@ -493,6 +582,7 @@ function bookmarkItem(bookmark) {
     return button;
   }
   rows.set(b.id, (values) => {
+    if (values.isNew === false && !showArchived) onOpened();
     Object.assign(b, values);
     draw();
   });
@@ -573,7 +663,7 @@ async function openDetails(bookmark) {
       btn("Close", async () => details.close())),
     detailsNotice,
     h("div", {},
-      h("a", { className: "full-title", href: b.url, target: "_blank", rel: "noopener noreferrer" }, b.title),
+      h("a", { className: "full-title", ...opens(b) }, b.title),
       h("p", { className: "muted" }, b.url)),
     likes,
     ...(b.note ? [h("div", {}, h("h2", {}, "Description"), h("p", { className: "body" }, b.note))] : []),
@@ -750,6 +840,8 @@ async function settingsView() {
             group.isOwner && !m.isOwner &&
               confirmBtn("Remove", `Remove ${m.name}?`, () => leave(m.id)))),
         group.isOwner && inviteBox(group),
+        group.isOwner &&
+          renameBox("Rename group", group.name, (name) => api("PATCH", `/groups/${group.id}`, { name })),
         h("div", {},
           group.isOwner
             ? confirmBtn("Delete group", `Delete "${group.name}" for everyone?`, async () => {
@@ -765,6 +857,7 @@ async function settingsView() {
       changeServerForm()),
     h("section", { className: "card stack" },
       h("h2", {}, `You are ${overview.user.name}`),
+      renameBox("Change my name", overview.user.name, (name) => api("PATCH", "/account", { name }), 40),
       h("p", { className: "muted" },
         "Your recovery key signs you in on another browser. Keep it somewhere safe and never share it: ",
         "anyone who has it can post as you. If it leaks, replace it. If you lose it, it can't be recovered."),
@@ -785,7 +878,20 @@ async function settingsView() {
 // ---- Start ----
 
 // Safari has no side panel, so this page opens as a popup, which needs its own width.
-if (!ext.sidePanel && !ext.sidebarAction) document.documentElement.classList.add("popup");
+const isSafari = !ext.sidePanel && !ext.sidebarAction;
+if (isSafari) document.documentElement.classList.add("popup");
+
+async function showUpdate() {
+  if (!isSafari) return;
+  const version = await findUpdate();
+  const line = document.getElementById("update");
+  line.hidden = !version;
+  if (!version) return;
+  line.replaceChildren(
+    `Version ${version} is available. `,
+    h("a", { href: DOWNLOAD_PAGE, target: "_blank", rel: "noopener noreferrer" }, "Download it"),
+  );
+}
 
 async function start() {
   const { server, key } = await getAccount();
@@ -807,6 +913,7 @@ async function start() {
 
 // Pick up other people's changes, unless that would interrupt typing.
 function autoRefresh() {
+  showUpdate().catch(console.error);
   if (document.hidden || screen !== "main" || !overview) return;
   const typing = [...document.querySelectorAll("input, textarea")].some(
     (el) => el === document.activeElement || el.value,
@@ -818,3 +925,4 @@ setInterval(autoRefresh, REFRESH_MS);
 document.addEventListener("visibilitychange", autoRefresh);
 
 run(null, start);
+showUpdate().catch(console.error);

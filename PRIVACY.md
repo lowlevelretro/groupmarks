@@ -1,6 +1,6 @@
 # GroupMarks privacy policy
 
-GroupMarks sends data only to the GroupMarks server you choose. The developer doesn't receive it unless you choose a server the developer runs.
+GroupMarks sends your data only to the GroupMarks server you choose. The developer doesn't receive it unless you choose a server the developer runs.
 
 **What is sent**
 
@@ -8,6 +8,8 @@ GroupMarks sends data only to the GroupMarks server you choose. The developer do
 - What you add or do in your groups: links, titles, descriptions, comments, thumbs up, archived links, and when you last viewed a list.
 
 A page's address and title are sent only when you save it. Your browsing history is not collected.
+
+The Safari version also asks GitHub about once a day whether there is a newer version. Nothing about you or your bookmarks is included, but like any website, GitHub receives your IP address.
 
 **What it's used for**
 

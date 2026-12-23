@@ -104,7 +104,7 @@ async function getOwnedGroup(ctx, id) {
 async function getList({ db, user }, id) {
   const list = await db
     .prepare(
-      `SELECT l.id, l.name, l.group_id, g.owner_id FROM lists l
+      `SELECT l.id, l.name, l.group_id, l.user_id, g.owner_id FROM lists l
        JOIN groups g ON g.id = l.group_id
        JOIN members m ON m.group_id = g.id AND m.user_id = ? WHERE l.id = ?`,
     )
@@ -157,6 +157,12 @@ async function replaceKey({ db, user, request, body }) {
   return { ok: true };
 }
 
+async function renameUser({ db, user, body }) {
+  const name = text(body.name, "Name", 40);
+  await db.prepare("UPDATE users SET name = ? WHERE id = ?").bind(name, user.id).run();
+  return { ok: true };
+}
+
 // What deleting the account would remove, so the panel can spell it out first.
 async function accountSummary({ db, user }) {
   const [groups, lists, bookmarks, comments] = await db.batch([
@@ -204,14 +210,20 @@ async function overview({ db, user }) {
       .bind(user.id),
     db
       .prepare(
-        `SELECT l.id, l.group_id, l.name,
+        // newLinks counts what this person hasn't opened. The other two count what others added
+        // since this person last looked at the list.
+        `SELECT l.id, l.group_id, l.name, l.user_id,
+           (SELECT COUNT(*) FROM bookmarks b WHERE b.list_id = l.id
+              AND NOT EXISTS (SELECT 1 FROM opened o WHERE o.bookmark_id = b.id AND o.user_id = ?1)
+              AND NOT EXISTS (SELECT 1 FROM archived a WHERE a.bookmark_id = b.id AND a.user_id = ?1)
+           ) AS newLinks,
            (SELECT COUNT(*) FROM bookmarks b WHERE b.list_id = l.id AND b.user_id != ?1
               AND NOT EXISTS (SELECT 1 FROM archived a WHERE a.bookmark_id = b.id AND a.user_id = ?1)
-              AND b.created_at > COALESCE(s.seen_at, m.joined_at)) +
+              AND b.created_at > COALESCE(s.seen_at, m.joined_at)) AS unseenLinks,
            (SELECT COUNT(*) FROM comments c JOIN bookmarks b ON b.id = c.bookmark_id
               WHERE b.list_id = l.id AND c.user_id != ?1
               AND NOT EXISTS (SELECT 1 FROM archived a WHERE a.bookmark_id = b.id AND a.user_id = ?1)
-              AND c.created_at > COALESCE(s.seen_at, m.joined_at)) AS unread
+              AND c.created_at > COALESCE(s.seen_at, m.joined_at)) AS newComments
          FROM lists l
          JOIN members m ON m.group_id = l.group_id AND m.user_id = ?1
          LEFT JOIN list_seen s ON s.list_id = l.id AND s.user_id = ?1
@@ -227,7 +239,14 @@ async function overview({ db, user }) {
       isOwner: !!g.is_owner,
       lists: lists.results
         .filter((l) => l.group_id === g.id)
-        .map(({ id, name, unread }) => ({ id, name, unread })),
+        .map((l) => ({
+          id: l.id,
+          name: l.name,
+          unread: l.unseenLinks + l.newComments,
+          newLinks: l.newLinks,
+          newComments: l.newComments,
+          canRename: !!g.is_owner || l.user_id === user.id,
+        })),
     })),
   };
 }
@@ -246,6 +265,13 @@ async function createGroup({ db, user, body }) {
       .bind(group.id, user.id, now),
   ]);
   return group;
+}
+
+async function renameGroup(ctx, id) {
+  await getOwnedGroup(ctx, id);
+  const name = text(ctx.body.name, "Group name", 60);
+  await ctx.db.prepare("UPDATE groups SET name = ? WHERE id = ?").bind(name, id).run();
+  return { ok: true };
 }
 
 async function deleteGroup(ctx, id) {
@@ -338,6 +364,16 @@ async function createList(ctx, groupId) {
     .first();
 }
 
+async function renameList(ctx, id) {
+  const list = await getList(ctx, id);
+  if (list.user_id !== ctx.user.id && list.owner_id !== ctx.user.id) {
+    throw new HttpError(403, "Only the person who made this list, or the group owner, can rename it.");
+  }
+  const name = text(ctx.body.name, "List name", 60);
+  await ctx.db.prepare("UPDATE lists SET name = ? WHERE id = ?").bind(name, id).run();
+  return { ok: true };
+}
+
 async function deleteList(ctx, id) {
   const list = await getList(ctx, id);
   if (list.owner_id !== ctx.user.id) throw new HttpError(403, "Only the group owner can delete lists.");
@@ -393,30 +429,32 @@ async function listBookmarks(ctx, id) {
   const before = Number(ctx.url.searchParams.get("before")) || Number.MAX_SAFE_INTEGER;
   const wantArchived = ctx.url.searchParams.has("archived") ? 1 : 0;
   const now = Date.now();
-  const archivedCount = await ctx.db
+  const counts = await ctx.db
     .prepare(
-      `SELECT COUNT(*) AS n FROM archived a JOIN bookmarks b ON b.id = a.bookmark_id
-       WHERE a.user_id = ? AND b.list_id = ?`,
+      `SELECT COUNT(*) AS everything, COUNT(a.bookmark_id) AS archived FROM bookmarks b
+       LEFT JOIN archived a ON a.bookmark_id = b.id AND a.user_id = ? WHERE b.list_id = ?`,
     )
     .bind(ctx.user.id, id)
-    .first("n");
+    .first();
   const { results } = await ctx.db
     .prepare(
       `SELECT b.id, b.url, b.title, b.note, b.created_at, b.user_id, u.name AS author,
-         (SELECT COUNT(*) FROM comments c WHERE c.bookmark_id = b.id) AS comments
+         (SELECT COUNT(*) FROM comments c WHERE c.bookmark_id = b.id) AS comments,
+         NOT EXISTS (SELECT 1 FROM opened o WHERE o.bookmark_id = b.id AND o.user_id = ?) AS is_new
        FROM bookmarks b JOIN users u ON u.id = b.user_id
        WHERE b.list_id = ? AND b.id < ?
          AND EXISTS (SELECT 1 FROM archived a WHERE a.bookmark_id = b.id AND a.user_id = ?) = ?
        ORDER BY b.id DESC LIMIT ?`,
     )
-    .bind(id, before, ctx.user.id, wantArchived, PAGE_SIZE + 1)
+    .bind(ctx.user.id, id, before, ctx.user.id, wantArchived, PAGE_SIZE + 1)
     .all();
   const page = results.slice(0, PAGE_SIZE);
   const likes = await likesFor(ctx, page.map((b) => b.id));
   return {
     // The panel sends this back to mark the list as read up to what it has actually shown.
     asOf: now,
-    archivedCount,
+    archivedCount: counts.archived,
+    total: counts.everything - counts.archived,
     more: results.length > PAGE_SIZE,
     bookmarks: page.map((b) => ({
       id: b.id,
@@ -426,6 +464,7 @@ async function listBookmarks(ctx, id) {
       createdAt: b.created_at,
       author: b.author,
       comments: b.comments,
+      isNew: !!b.is_new,
       ...likes(b.id),
       canDelete: b.user_id === ctx.user.id || list.owner_id === ctx.user.id,
     })),
@@ -450,13 +489,15 @@ async function addBookmark(ctx, listId) {
   const url = webUrl(ctx.body.url);
   const title = text(ctx.body.title, "Title", 300, false) || url.slice(0, 300);
   const note = text(ctx.body.note, "Note", 1000, false);
-  return ctx.db
+  const bookmark = await ctx.db
     .prepare(
       `INSERT INTO bookmarks (list_id, user_id, url, title, note, created_at)
        VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
     )
     .bind(listId, ctx.user.id, url, title, note, Date.now())
     .first();
+  await markOpened(ctx, bookmark.id); // They were just on the page.
+  return bookmark;
 }
 
 async function deleteBookmark(ctx, id) {
@@ -488,6 +529,24 @@ async function addComment(ctx, bookmarkId) {
     )
     .bind(bookmarkId, ctx.user.id, text(ctx.body.body, "Comment", 2000), Date.now())
     .first();
+}
+
+const markOpened = ({ db, user }, id) =>
+  db.prepare("INSERT OR IGNORE INTO opened VALUES (?, ?)").bind(user.id, id).run();
+
+async function open(ctx, id) {
+  await getBookmark(ctx, id);
+  await markOpened(ctx, id);
+  return { ok: true };
+}
+
+async function openAll(ctx, listId) {
+  await getList(ctx, listId);
+  await ctx.db
+    .prepare("INSERT OR IGNORE INTO opened SELECT ?, id FROM bookmarks WHERE list_id = ?")
+    .bind(ctx.user.id, listId)
+    .run();
+  return { ok: true };
 }
 
 async function archive(ctx, id) {
@@ -543,18 +602,23 @@ const routes = [
   ["GET", /^\/api\/overview$/, overview],
   ["POST", /^\/api\/key$/, replaceKey],
   ["GET", /^\/api\/account$/, accountSummary],
+  ["PATCH", /^\/api\/account$/, renameUser],
   ["DELETE", /^\/api\/account$/, deleteAccount],
   ["POST", /^\/api\/join$/, join],
   ["POST", /^\/api\/groups$/, createGroup],
+  ["PATCH", /^\/api\/groups\/(\d+)$/, renameGroup],
   ["DELETE", /^\/api\/groups\/(\d+)$/, deleteGroup],
   ["GET", /^\/api\/groups\/(\d+)\/members$/, listMembers],
   ["DELETE", /^\/api\/groups\/(\d+)\/members\/(\d+)$/, removeMember],
   ["POST", /^\/api\/groups\/(\d+)\/invites$/, createInvite],
   ["POST", /^\/api\/groups\/(\d+)\/lists$/, createList],
+  ["PATCH", /^\/api\/lists\/(\d+)$/, renameList],
   ["DELETE", /^\/api\/lists\/(\d+)$/, deleteList],
   ["GET", /^\/api\/lists\/(\d+)\/bookmarks$/, listBookmarks],
   ["POST", /^\/api\/lists\/(\d+)\/bookmarks$/, addBookmark],
   ["POST", /^\/api\/lists\/(\d+)\/seen$/, markSeen],
+  ["POST", /^\/api\/lists\/(\d+)\/open-all$/, openAll],
+  ["POST", /^\/api\/bookmarks\/(\d+)\/open$/, open],
   ["DELETE", /^\/api\/bookmarks\/(\d+)$/, deleteBookmark],
   ["POST", /^\/api\/bookmarks\/(\d+)\/like$/, like],
   ["DELETE", /^\/api\/bookmarks\/(\d+)\/like$/, unlike],
