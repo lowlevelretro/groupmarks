@@ -141,6 +141,25 @@ test("only the author can edit a comment, and edits are marked", async () => {
   assert.equal((await ok(ann.key, "GET", `/bookmarks/${id}/comments`))[0].canEdit, false);
 });
 
+test("archiving hides a link and its unread count for one person only, and can be undone", async () => {
+  const { id } = await ok(ann.key, "POST", `/lists/${list.id}/bookmarks`, { url: "https://f.test" });
+  const page = (p, query = "") => ok(p.key, "GET", `/lists/${list.id}/bookmarks${query}`);
+  const has = (result) => result.bookmarks.some((b) => b.id === id);
+  const unread = async () => (await ok(bob.key, "GET", "/overview")).groups[0].lists[0].unread;
+  const before = await unread();
+  await ok(bob.key, "POST", `/bookmarks/${id}/archive`);
+  await ok(bob.key, "POST", `/bookmarks/${id}/archive`);
+  await ok(ann.key, "POST", `/bookmarks/${id}/comments`, { body: "still talking" });
+  assert.equal(await unread(), before - 1);
+  assert.deepEqual([has(await page(bob)), has(await page(ann))], [false, true]);
+  const archived = await page(bob, "?archived=1");
+  assert.deepEqual(archived.bookmarks.map((b) => b.id), [id]);
+  assert.equal(archived.archivedCount, 1);
+  assert.equal((await page(ann)).archivedCount, 0);
+  await ok(bob.key, "DELETE", `/bookmarks/${id}/archive`);
+  assert.equal(has(await page(bob)), true);
+});
+
 test("only web links are accepted", async () => {
   for (const url of ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "nope"]) {
     await fails(400, ann.key, "POST", `/lists/${list.id}/bookmarks`, { url });
@@ -165,6 +184,8 @@ test("outsiders can't read or change anything", async () => {
     ["POST", `/bookmarks/${id}/comments`, { body: "x" }],
     ["POST", `/bookmarks/${id}/like`],
     ["DELETE", `/bookmarks/${id}/like`],
+    ["POST", `/bookmarks/${id}/archive`],
+    ["DELETE", `/bookmarks/${id}/archive`],
     ["PATCH", `/comments/${comment.id}`, { body: "x" }],
     ["DELETE", `/comments/${comment.id}`],
   ]) {

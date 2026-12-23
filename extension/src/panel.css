@@ -101,6 +101,13 @@ form, .stack { display: grid; gap: 8px; }
 .pill:hover > .tip, .pill:focus-visible > .tip { display: block; }
 #details .tip { display: none; } /* The names are already written out there. */
 
+/* Nobody has given a thumbs up yet. */
+.like.none { opacity: 0.35; filter: grayscale(1); }
+.like.none:hover, .like.none:focus-visible { opacity: 1; filter: none; }
+.dismiss { color: var(--muted); font-size: 16px; line-height: 1; }
+.dismiss:hover { color: var(--alert); }
+.bookmarks > li.gone { cursor: default; min-height: 46px; }
+
 #details {
   width: min(100% - 32px, 460px);
   height: 100%;

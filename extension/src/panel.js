@@ -9,6 +9,7 @@ const REFRESH_MS = 60_000;
 let overview;
 let groupId;
 let listId;
+let showArchived = false;
 let screen = "main"; // "welcome", "main" or "settings"
 
 // ---- Helpers ----
@@ -95,6 +96,13 @@ function when(ms) {
   return new Date(ms).toLocaleDateString(undefined, { dateStyle: "medium" });
 }
 
+// Short date for the list: the year appears only when it isn't this year.
+function dateOf(ms) {
+  const date = new Date(ms);
+  const year = date.getFullYear() === new Date().getFullYear() ? undefined : "numeric";
+  return date.toLocaleDateString(undefined, { month: "short", day: "numeric", year });
+}
+
 function siteOf(url) {
   try {
     return new URL(url).hostname.replace(/^www\./, "");
@@ -125,6 +133,7 @@ async function refresh() {
 
 async function select(newGroupId, newListId) {
   groupId = newGroupId;
+  showArchived = false;
   listId = newListId ?? overview.groups.find((g) => g.id === groupId)?.lists[0]?.id;
   await ext.storage.local.set({ groupId, listId });
   await refresh();
@@ -241,10 +250,11 @@ async function mainView() {
   const list = group.lists.find((l) => l.id === listId);
   if (!list) return [header, listBar, newList, h("p", {}, "This group has no lists. Add one to start.")];
 
-  const page = await api("GET", `/lists/${list.id}/bookmarks`);
+  const path = `/lists/${list.id}/bookmarks?${showArchived ? "archived=1&" : ""}`;
+  const page = await api("GET", path);
   rows.clear();
   const items = h("ul", { className: "bookmarks" }, page.bookmarks.map(bookmarkItem));
-  if (list.unread) {
+  if (list.unread && !showArchived) {
     await api("POST", `/lists/${list.id}/seen`, { at: page.asOf });
     list.unread = 0; // The number stays visible until the next refresh.
     setBadge(overview);
@@ -252,7 +262,7 @@ async function mainView() {
 
   let last = page.bookmarks.at(-1)?.id;
   const older = btn("Show older", async () => {
-    const next = await api("GET", `/lists/${list.id}/bookmarks?before=${last}`);
+    const next = await api("GET", `${path}before=${last}`);
     items.append(...next.bookmarks.map(bookmarkItem));
     last = next.bookmarks.at(-1)?.id ?? last;
     older.hidden = !next.more;
@@ -263,10 +273,18 @@ async function mainView() {
     header,
     listBar,
     newList,
-    saveForm(list),
-    page.bookmarks.length ? items : h("p", { className: "muted" }, "Nothing here yet. Save the first page."),
+    showArchived
+      ? h("p", { className: "muted" }, "Links you archived. Only you stopped seeing them.")
+      : saveForm(list),
+    page.bookmarks.length ? items : h("p", { className: "muted" },
+          showArchived || page.archivedCount ? "Nothing here." : "Nothing here yet. Save the first page."),
     older,
-    group.isOwner &&
+    (showArchived || page.archivedCount > 0) &&
+      h("div", {}, btn(showArchived ? "Back to list" : `Archived (${page.archivedCount})`, async () => {
+        showArchived = !showArchived;
+        await render();
+      }, "link")),
+    group.isOwner && !showArchived &&
       h(
         "div",
         {},
@@ -323,7 +341,7 @@ function likeButton(b, onChange) {
     "button",
     {
       type: "button",
-      className: "pill like",
+      className: b.likes.length ? "pill like" : "pill like none",
       "aria-pressed": String(b.liked),
       "aria-label": `Thumbs up, ${b.likes.length}${names && `: ${names}`}`,
       onclick: (e) =>
@@ -341,14 +359,16 @@ function bookmarkItem(bookmark) {
   const b = { ...bookmark };
   const li = h("li", {
     onclick: (e) => {
-      if (!e.target.closest("a, button")) run(null, () => openDetails(b));
+      if (!li.classList.contains("gone") && !e.target.closest("a, button")) run(null, () => openDetails(b));
     },
   });
   const draw = () =>
     li.replaceChildren(
       h("div", { className: "summary" },
         h("a", { className: "title", href: b.url, target: "_blank", rel: "noopener noreferrer", title: b.title }, b.title),
-        h("p", { className: "muted" }, `${b.author}, ${when(b.createdAt)}, ${siteOf(b.url)}`)),
+        h("p", { className: "muted" },
+          h("span", { title: new Date(b.createdAt).toLocaleString() }, `Added ${dateOf(b.createdAt)}`),
+          ` by ${b.author}, ${siteOf(b.url)}`)),
       h("button", {
         type: "button",
         className: "pill",
@@ -357,7 +377,28 @@ function bookmarkItem(bookmark) {
         onclick: () => run(null, () => openDetails(b)),
       }, "💬", b.comments > 0 && ` ${b.comments}`),
       likeButton(b, (values) => patch(b, values)),
+      archiveButton(),
     );
+  // Swaps the row for a short message with an undo, until the list next refreshes.
+  function archiveButton() {
+    const label = showArchived ? "Put back in the list" : "Archive, for you only";
+    const [act, undo] = showArchived ? ["DELETE", "POST"] : ["POST", "DELETE"];
+    const button = btn(showArchived ? "↩" : "×", async () => {
+      await api(act, `/bookmarks/${b.id}/archive`);
+      rows.delete(b.id);
+      li.classList.add("gone");
+      li.replaceChildren(
+        h("p", { className: "muted summary" }, `${showArchived ? "Put back" : "Archived"}: ${b.title}`),
+        btn("Undo", async () => {
+          await api(undo, `/bookmarks/${b.id}/archive`);
+          await refresh();
+        }, "link"),
+      );
+    }, "pill dismiss");
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    return button;
+  }
   rows.set(b.id, (values) => {
     Object.assign(b, values);
     draw();
@@ -435,7 +476,7 @@ async function openDetails(bookmark) {
   detailsNotice.hidden = true;
   details.replaceChildren(
     h("div", { className: "row spread" },
-      h("span", { className: "muted" }, `Added by ${b.author} ${when(b.createdAt)}`),
+      h("span", { className: "muted" }, `Added by ${b.author} on ${new Date(b.createdAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`),
       btn("Close", async () => details.close())),
     detailsNotice,
     h("div", {},
@@ -455,7 +496,7 @@ async function openDetails(bookmark) {
       h("div", { className: "row" }, submit("Post")),
     ),
     ...(b.canDelete
-      ? [h("div", {}, confirmBtn("Delete bookmark", "Delete this for everyone?", async () => {
+      ? [h("div", {}, confirmBtn("Delete for everyone", "Really delete for the whole group?", async () => {
           await api("DELETE", `/bookmarks/${b.id}`);
           details.close();
           await refresh();

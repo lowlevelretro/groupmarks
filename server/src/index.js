@@ -144,9 +144,11 @@ async function overview({ db, user }) {
       .prepare(
         `SELECT l.id, l.group_id, l.name,
            (SELECT COUNT(*) FROM bookmarks b WHERE b.list_id = l.id AND b.user_id != ?1
+              AND NOT EXISTS (SELECT 1 FROM archived a WHERE a.bookmark_id = b.id AND a.user_id = ?1)
               AND b.created_at > COALESCE(s.seen_at, m.joined_at)) +
            (SELECT COUNT(*) FROM comments c JOIN bookmarks b ON b.id = c.bookmark_id
               WHERE b.list_id = l.id AND c.user_id != ?1
+              AND NOT EXISTS (SELECT 1 FROM archived a WHERE a.bookmark_id = b.id AND a.user_id = ?1)
               AND c.created_at > COALESCE(s.seen_at, m.joined_at)) AS unread
          FROM lists l
          JOIN members m ON m.group_id = l.group_id AND m.user_id = ?1
@@ -325,21 +327,32 @@ async function unlike(ctx, id) {
 async function listBookmarks(ctx, id) {
   const list = await getList(ctx, id);
   const before = Number(ctx.url.searchParams.get("before")) || Number.MAX_SAFE_INTEGER;
+  const wantArchived = ctx.url.searchParams.has("archived") ? 1 : 0;
   const now = Date.now();
+  const archivedCount = await ctx.db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM archived a JOIN bookmarks b ON b.id = a.bookmark_id
+       WHERE a.user_id = ? AND b.list_id = ?`,
+    )
+    .bind(ctx.user.id, id)
+    .first("n");
   const { results } = await ctx.db
     .prepare(
       `SELECT b.id, b.url, b.title, b.note, b.created_at, b.user_id, u.name AS author,
          (SELECT COUNT(*) FROM comments c WHERE c.bookmark_id = b.id) AS comments
        FROM bookmarks b JOIN users u ON u.id = b.user_id
-       WHERE b.list_id = ? AND b.id < ? ORDER BY b.id DESC LIMIT ?`,
+       WHERE b.list_id = ? AND b.id < ?
+         AND EXISTS (SELECT 1 FROM archived a WHERE a.bookmark_id = b.id AND a.user_id = ?) = ?
+       ORDER BY b.id DESC LIMIT ?`,
     )
-    .bind(id, before, PAGE_SIZE + 1)
+    .bind(id, before, ctx.user.id, wantArchived, PAGE_SIZE + 1)
     .all();
   const page = results.slice(0, PAGE_SIZE);
   const likes = await likesFor(ctx, page.map((b) => b.id));
   return {
     // The panel sends this back to mark the list as read up to what it has actually shown.
     asOf: now,
+    archivedCount,
     more: results.length > PAGE_SIZE,
     bookmarks: page.map((b) => ({
       id: b.id,
@@ -413,6 +426,24 @@ async function addComment(ctx, bookmarkId) {
     .first();
 }
 
+async function archive(ctx, id) {
+  await getBookmark(ctx, id);
+  await ctx.db
+    .prepare("INSERT OR IGNORE INTO archived VALUES (?, ?, ?)")
+    .bind(ctx.user.id, id, Date.now())
+    .run();
+  return { ok: true };
+}
+
+async function unarchive(ctx, id) {
+  await getBookmark(ctx, id);
+  await ctx.db
+    .prepare("DELETE FROM archived WHERE user_id = ? AND bookmark_id = ?")
+    .bind(ctx.user.id, id)
+    .run();
+  return { ok: true };
+}
+
 async function findComment(ctx, id) {
   const comment = await ctx.db
     .prepare("SELECT bookmark_id, user_id FROM comments WHERE id = ?")
@@ -460,6 +491,8 @@ const routes = [
   ["DELETE", /^\/api\/bookmarks\/(\d+)$/, deleteBookmark],
   ["POST", /^\/api\/bookmarks\/(\d+)\/like$/, like],
   ["DELETE", /^\/api\/bookmarks\/(\d+)\/like$/, unlike],
+  ["POST", /^\/api\/bookmarks\/(\d+)\/archive$/, archive],
+  ["DELETE", /^\/api\/bookmarks\/(\d+)\/archive$/, unarchive],
   ["GET", /^\/api\/bookmarks\/(\d+)\/comments$/, listComments],
   ["POST", /^\/api\/bookmarks\/(\d+)\/comments$/, addComment],
   ["PATCH", /^\/api\/comments\/(\d+)$/, editComment],
