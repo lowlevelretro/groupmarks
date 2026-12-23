@@ -253,6 +253,49 @@ test("replacing a key keeps the person and retires the old key for good", async 
   await fails(400, bob.key, "POST", "/key", { key: oldKey }); // Can't go back to it either.
 });
 
+test("deleting an account removes that person's things everywhere, and nobody else's", async () => {
+  const zoe = await person("Zoe");
+  const join = async (owner, groupId, who) => {
+    const { code } = await ok(owner.key, "POST", `/groups/${groupId}/invites`);
+    await ok(who.key, "POST", "/join", { code });
+  };
+  const add = (who, listId, url) => ok(who.key, "POST", `/lists/${listId}/bookmarks`, { url });
+  const page = async (listId) => (await ok(ann.key, "GET", `/lists/${listId}/bookmarks`)).bookmarks;
+
+  // Her own group, which Ann has joined; and a list, link, comment and thumbs up in Ann's group.
+  const own = await ok(zoe.key, "POST", "/groups", { name: "Zoe's" });
+  await join(zoe, own.id, ann);
+  await join(ann, group.id, zoe);
+  const zoesList = await ok(zoe.key, "POST", `/groups/${group.id}/lists`, { name: "Zoe's list" });
+  await add(ann, zoesList.id, "https://ann-in-zoes-list.test");
+  const annsLink = await add(ann, list.id, "https://ann-keeps.test");
+  const zoesLink = await add(zoe, list.id, "https://zoe-loses.test");
+  await ok(zoe.key, "POST", `/bookmarks/${annsLink.id}/comments`, { body: "from Zoe" });
+  await ok(ann.key, "POST", `/bookmarks/${annsLink.id}/comments`, { body: "from Ann" });
+  await ok(ann.key, "POST", `/bookmarks/${zoesLink.id}/comments`, { body: "on Zoe's link" });
+  await ok(zoe.key, "POST", `/bookmarks/${annsLink.id}/like`);
+  await ok(ann.key, "DELETE", `/groups/${group.id}/members/${zoe.id}`); // Even after leaving.
+
+  assert.deepEqual(await ok(zoe.key, "GET", "/account"), {
+    groups: ["Zoe's"],
+    lists: [{ name: "Zoe's list", group: "Team" }],
+    bookmarks: 1,
+    comments: 1,
+  });
+  await ok(zoe.key, "DELETE", "/account");
+
+  await fails(401, zoe.key, "GET", "/overview");
+  const { groups } = await ok(ann.key, "GET", "/overview");
+  assert.deepEqual(groups.map((g) => g.name), ["Team"]);
+  assert.ok(!groups[0].lists.some((l) => l.id === zoesList.id));
+  const left = await page(list.id);
+  assert.ok(!left.some((b) => b.id === zoesLink.id));
+  assert.deepEqual(left.find((b) => b.id === annsLink.id).likes, []);
+  const comments = await ok(ann.key, "GET", `/bookmarks/${annsLink.id}/comments`);
+  assert.deepEqual(comments.map((c) => c.body), ["from Ann"]);
+  assert.ok((await ok(bob.key, "GET", "/overview")).groups.length); // Others are untouched.
+});
+
 test("deleting a group removes everything in it", async () => {
   await ok(ann.key, "DELETE", `/groups/${group.id}`);
   await fails(404, bob.key, "GET", `/lists/${list.id}/bookmarks`);

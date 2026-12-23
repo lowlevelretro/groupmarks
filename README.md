@@ -103,6 +103,7 @@ Get the latest copy of the project and run `npm install` and `npm run deploy` ag
 - Only a group's owner can invite. Each invite code works once and expires after 7 days.
 - A lost key can't be recovered. Copy it from Settings and keep it somewhere safe.
 - If a key leaks, "Replace my key" in Settings retires it at once. Your other browsers then need the new recovery key. Whoever has the leaked key can do this too, so act quickly.
+- "Delete my account" in Settings removes a person's links and comments everywhere, the lists they created, and the groups they own. Lists made before this was added count as the group owner's.
 - Anyone who can reach the server can register and start their own group, but can see only the groups they belong to.
 - Whoever runs the server can read the bookmarks and comments, which aren't end-to-end encrypted.
 

@@ -676,11 +676,52 @@ function inviteBox(group) {
 
 const signOutBtn = () =>
   confirmBtn("Sign out of this browser", "Saved your key? Sign out", async () => {
-    await ext.storage.local.remove(["server", "key", "nextKey", "groupId", "listId"]);
-    groupId = listId = undefined;
-    ext.action.setBadgeText({ text: "" });
-    await show("welcome");
+    await forgetAccount();
   });
+
+async function forgetAccount() {
+  await ext.storage.local.remove(["server", "key", "nextKey", "groupId", "listId"]);
+  groupId = listId = undefined;
+  ext.action.setBadgeText({ text: "" });
+  await show("welcome");
+}
+
+const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+function deleteAccountBox() {
+  const box = h("div", { className: "stack" });
+  const open = btn("Delete my account", async () => {
+    const mine = await api("GET", "/account");
+    const typed = field("Type DELETE to confirm", { autocomplete: "off", pattern: "\\s*[Dd][Ee][Ll][Ee][Tt][Ee]\\s*", title: "Type DELETE" });
+    box.replaceChildren(
+      form(
+        async () => {
+          await api("DELETE", "/account");
+          await forgetAccount();
+        },
+        h("h2", {}, "Delete your account?"),
+        h("p", {}, "This can't be undone. It deletes, for everyone:"),
+        h("ul", {},
+          mine.groups.length > 0 &&
+            h("li", {}, `Every group you own, with all its lists and links: ${mine.groups.join(", ")}`),
+          mine.lists.length > 0 &&
+            h("li", {}, "All lists you created in other groups: ",
+              mine.lists.map((l) => `${l.name} (${l.group})`).join(", ")),
+          h("li", {}, `${count(mine.bookmarks, "link")} and ${count(mine.comments, "comment")} you added`),
+          h("li", {}, "Your name, key, thumbs up and archive")),
+        (mine.groups.length > 0 || mine.lists.length > 0) &&
+          h("p", {}, "Links and comments other people added to those groups and lists are deleted too."),
+        typed,
+        h("div", { className: "row" },
+          h("button", { type: "submit", className: "danger" }, "Delete everything"),
+          btn("Cancel", async () => box.replaceChildren(h("div", {}, open)))),
+      ),
+    );
+    typed.focus();
+  }, "link danger");
+  box.append(h("div", {}, open));
+  return box;
+}
 
 async function settingsView() {
   const group = currentGroup();
@@ -736,7 +777,8 @@ async function settingsView() {
         })),
       h("p", { id: "key-replaced", role: "status", hidden: true },
         "Key replaced. Copy the new recovery key above, save it, and paste it into your other browsers."),
-      h("div", {}, signOutBtn())),
+      h("div", {}, signOutBtn()),
+      deleteAccountBox()),
   ];
 }
 

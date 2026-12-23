@@ -24,7 +24,9 @@ Your key and server address are stored in your browser. Everything else is store
 
 **Deleting it**
 
-You can delete links and comments you added. To have other data removed, contact whoever runs your server.
+You can delete links and comments you added one at a time. "Delete my account" in Settings removes everything from the server's database at once: your name, key, links, comments, thumbs up and archive, along with any lists you created and groups you own. The server's hosting provider may keep backups for a limited time.
+
+If you no longer have your key, contact whoever runs your server.
 
 **Questions**
 

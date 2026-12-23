@@ -157,6 +157,42 @@ async function replaceKey({ db, user, request, body }) {
   return { ok: true };
 }
 
+// What deleting the account would remove, so the panel can spell it out first.
+async function accountSummary({ db, user }) {
+  const [groups, lists, bookmarks, comments] = await db.batch([
+    db.prepare("SELECT name FROM groups WHERE owner_id = ? ORDER BY id").bind(user.id),
+    db
+      .prepare(
+        `SELECT l.name, g.name AS group_name FROM lists l JOIN groups g ON g.id = l.group_id
+         WHERE l.user_id = ?1 AND g.owner_id != ?1 ORDER BY l.id`,
+      )
+      .bind(user.id),
+    db.prepare("SELECT COUNT(*) AS n FROM bookmarks WHERE user_id = ?").bind(user.id),
+    db.prepare("SELECT COUNT(*) AS n FROM comments WHERE user_id = ?").bind(user.id),
+  ]);
+  return {
+    groups: groups.results.map((g) => g.name),
+    lists: lists.results.map((l) => ({ name: l.name, group: l.group_name })),
+    bookmarks: bookmarks.results[0].n,
+    comments: comments.results[0].n,
+  };
+}
+
+// One transaction. Foreign keys remove whatever hangs off each row: a group's lists, a list's
+// links, a link's comments, and this person's memberships, thumbs up, archive and read markers.
+async function deleteAccount({ db, user }) {
+  await db.batch(
+    [
+      "DELETE FROM groups WHERE owner_id = ?",
+      "DELETE FROM lists WHERE user_id = ?",
+      "DELETE FROM bookmarks WHERE user_id = ?",
+      "DELETE FROM comments WHERE user_id = ?",
+      "DELETE FROM users WHERE id = ?",
+    ].map((sql) => db.prepare(sql).bind(user.id)),
+  );
+  return { ok: true };
+}
+
 // Everything the panel needs to draw its menus, with unread counts per list.
 async function overview({ db, user }) {
   const [groups, lists] = await db.batch([
@@ -206,8 +242,8 @@ async function createGroup({ db, user, body }) {
   await db.batch([
     db.prepare("INSERT INTO members VALUES (?, ?, ?)").bind(group.id, user.id, now),
     db
-      .prepare("INSERT INTO lists (group_id, name, created_at) VALUES (?, 'General', ?)")
-      .bind(group.id, now),
+      .prepare("INSERT INTO lists (group_id, user_id, name, created_at) VALUES (?, ?, 'General', ?)")
+      .bind(group.id, user.id, now),
   ]);
   return group;
 }
@@ -295,8 +331,10 @@ async function join({ env, db, user, request, body }) {
 async function createList(ctx, groupId) {
   await getGroup(ctx, groupId);
   return ctx.db
-    .prepare("INSERT INTO lists (group_id, name, created_at) VALUES (?, ?, ?) RETURNING id, name")
-    .bind(groupId, text(ctx.body.name, "List name", 60), Date.now())
+    .prepare(
+      "INSERT INTO lists (group_id, user_id, name, created_at) VALUES (?, ?, ?, ?) RETURNING id, name",
+    )
+    .bind(groupId, ctx.user.id, text(ctx.body.name, "List name", 60), Date.now())
     .first();
 }
 
@@ -504,6 +542,8 @@ async function deleteComment(ctx, id) {
 const routes = [
   ["GET", /^\/api\/overview$/, overview],
   ["POST", /^\/api\/key$/, replaceKey],
+  ["GET", /^\/api\/account$/, accountSummary],
+  ["DELETE", /^\/api\/account$/, deleteAccount],
   ["POST", /^\/api\/join$/, join],
   ["POST", /^\/api\/groups$/, createGroup],
   ["DELETE", /^\/api\/groups\/(\d+)$/, deleteGroup],
