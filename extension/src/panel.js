@@ -1,4 +1,18 @@
-import { api, clearKey, ext, generateKey, getKey, setBadge, setKey } from "./api.js";
+import {
+  api,
+  checkServer,
+  ext,
+  generateKey,
+  getAccount,
+  INVITE,
+  inviteLink,
+  KEY,
+  parseLink,
+  parseServer,
+  recoveryKey,
+  setAccount,
+  setBadge,
+} from "./api.js";
 
 const app = document.getElementById("app");
 const notice = document.getElementById("notice");
@@ -10,7 +24,7 @@ let overview;
 let groupId;
 let listId;
 let showArchived = false;
-let screen = "main"; // "welcome", "main" or "settings"
+let screen = "main"; // "welcome", "server", "main" or "settings"
 
 // ---- Helpers ----
 
@@ -142,7 +156,7 @@ async function select(newGroupId, newListId) {
 let renderCount = 0;
 async function render() {
   const current = ++renderCount;
-  const views = { welcome: welcomeView, main: mainView, settings: settingsView };
+  const views = { welcome: welcomeView, server: serverView, main: mainView, settings: settingsView };
   const content = await views[screen]();
   // A slower, older render must not replace a newer one.
   if (current === renderCount) app.replaceChildren(...content.filter(Boolean));
@@ -155,40 +169,92 @@ async function show(name) {
 
 // ---- First run ----
 
+const nameField = () => field("Your name", { maxLength: 40, autocomplete: "nickname" });
+const serverField = () =>
+  field("Server address", { placeholder: "groupmarks.example.com", autocapitalize: "off", spellcheck: false });
+
 function welcomeView() {
-  const name = field("Your name", { maxLength: 40, autocomplete: "nickname" });
-  const key = field("Recovery key", { autocomplete: "off", type: "password" });
+  // One new key per visit to this screen, so trying again doesn't leave extra users behind.
+  const newKey = generateKey();
+  const invite = field("Invite", { autocomplete: "off", placeholder: "Paste your invite" });
+  const inviteName = nameField();
+  const server = serverField();
+  const serverName = nameField();
+  const recovery = field("Recovery key", { autocomplete: "off", type: "password" });
+
+  async function register(address, name) {
+    const account = { server: address, key: newKey };
+    await checkServer(address);
+    await api("POST", "/register", { name }, account);
+    return account;
+  }
+
   return [
     h("h1", {}, "GroupMarks"),
     h("p", {}, "Bookmarks you share with a group. Your own bookmarks are never touched."),
     form(
       async () => {
-        const newKey = generateKey();
-        await api("POST", "/register", { name: name.value }, newKey);
-        await signIn(newKey);
+        const { server: address, secret } = parseLink(invite.value, INVITE, "invite");
+        const account = await register(address, inviteName.value);
+        const group = await api("POST", "/join", { code: secret }, account);
+        await signIn(account, group.id);
       },
-      h("h2", {}, "Pick the name your group will see"),
-      name,
-      submit("Get started"),
+      h("h2", {}, "I have an invite"),
+      invite,
+      inviteName,
+      submit("Join"),
+    ),
+    form(
+      async () => signIn(await register(parseServer(server.value), serverName.value)),
+      h("h2", {}, "Connect to a server"),
+      server,
+      serverName,
+      h("button", { type: "submit" }, "Connect"),
     ),
     form(
       async () => {
-        const existing = key.value.trim();
-        await api("GET", "/overview", undefined, existing);
-        await signIn(existing);
+        const { server: address, secret } = parseLink(recovery.value, KEY, "recovery key");
+        const account = { server: address, key: secret };
+        await checkServer(address);
+        await api("GET", "/overview", undefined, account);
+        await signIn(account);
       },
-      h("h2", {}, "Already use GroupMarks in another browser?"),
-      key,
+      h("h2", {}, "I already use GroupMarks in another browser"),
+      recovery,
       h("button", { type: "submit" }, "Use this key"),
     ),
   ];
 }
 
-async function signIn(key) {
-  await setKey(key);
+async function signIn(account, newGroupId) {
+  await setAccount(account);
+  groupId = newGroupId;
+  listId = undefined;
   screen = "main";
   await refresh();
 }
+
+// Points the same key at another address, for when a server moves.
+function changeServerForm() {
+  const server = serverField();
+  return form(
+    async () => {
+      const { key } = await getAccount();
+      const account = { server: parseServer(server.value), key };
+      await checkServer(account.server);
+      await api("GET", "/overview", undefined, account);
+      await signIn(account);
+    },
+    h("div", { className: "row" }, server, submit("Connect")),
+  );
+}
+
+// For anyone signed in before the server became a setting.
+const serverView = () => [
+  h("h1", {}, "Which server do you use?"),
+  h("p", {}, "You're still signed in. Enter your GroupMarks server's address to carry on."),
+  changeServerForm(),
+];
 
 // ---- Bookmarks ----
 
@@ -522,16 +588,21 @@ details.addEventListener("click", (e) => {
 // ---- Groups and settings ----
 
 function joinForm() {
-  const code = field("Invite code", { autocomplete: "off" });
+  const invite = field("Invite", { autocomplete: "off", placeholder: "Paste your invite" });
   return form(
     async () => {
-      const group = await api("POST", "/join", { code: code.value });
+      const { server, secret } = parseLink(invite.value, INVITE, "invite");
+      const current = (await getAccount()).server;
+      if (server !== current) {
+        throw new Error(`That invite is for ${server}, but you're connected to ${current}.`);
+      }
+      const group = await api("POST", "/join", { code: secret });
       screen = "main";
       await loadOverview();
       await select(group.id);
     },
     h("h2", {}, "Join a group"),
-    h("div", { className: "row" }, code, submit("Join")),
+    h("div", { className: "row" }, invite, submit("Join")),
   );
 }
 
@@ -554,18 +625,18 @@ function inviteBox(group) {
   box.append(
     btn("Invite someone", async () => {
       const { code, expiresAt } = await api("POST", `/groups/${group.id}/invites`);
+      const link = inviteLink((await getAccount()).server, code);
       const until = new Date(expiresAt).toLocaleDateString(undefined, { dateStyle: "medium" });
       const message =
         `${overview.user.name} invited you to share bookmarks in "${group.name}" on GroupMarks.\n\n` +
         `1. Install the GroupMarks browser extension.\n` +
-        `2. Open it and pick a name.\n` +
-        `3. Paste this invite code: ${code}\n\n` +
-        `The code works once and expires on ${until}.`;
+        `2. Open it, paste this invite and pick a name:\n\n${link}\n\n` +
+        `The invite works once and expires on ${until}.`;
       const mailto =
         `mailto:?subject=${encodeURIComponent(`Join ${group.name} on GroupMarks`)}` +
         `&body=${encodeURIComponent(message.replaceAll("\n", "\r\n"))}`;
       box.replaceChildren(
-        h("code", {}, code),
+        h("code", {}, link),
         h("p", { className: "muted" }, `Works for one person, until ${until}.`),
         h("div", { className: "row" },
           h("a", { href: mailto, target: "_blank" }, "Write email"),
@@ -579,7 +650,7 @@ function inviteBox(group) {
 async function settingsView() {
   const group = currentGroup();
   const members = group ? await api("GET", `/groups/${group.id}/members`) : [];
-  const key = await getKey();
+  const account = await getAccount();
   const leave = async (userId) => {
     await api("DELETE", `/groups/${group.id}/members/${userId}`);
     await refresh();
@@ -612,15 +683,19 @@ async function settingsView() {
             : confirmBtn("Leave group", `Leave "${group.name}"?`, () => leave(overview.user.id)))),
     h("section", { className: "card stack" }, joinForm(), createGroupForm()),
     h("section", { className: "card stack" },
+      h("h2", {}, "Server"),
+      h("p", {}, account.server),
+      h("p", { className: "muted" }, "If your server moves, enter its new address here. You keep the same key."),
+      changeServerForm()),
+    h("section", { className: "card stack" },
       h("h2", {}, `You are ${overview.user.name}`),
       h("p", { className: "muted" },
         "Your recovery key signs you in on another browser. Keep it somewhere safe and never share it: ",
         "anyone who has it can post as you, and it can't be replaced if you lose it."),
-      h("div", { className: "row" }, copyBtn("Copy recovery key", key)),
+      h("div", { className: "row" }, copyBtn("Copy recovery key", recoveryKey(account))),
       h("div", {},
         confirmBtn("Sign out of this browser", "Saved your key? Sign out", async () => {
-          await clearKey();
-          await ext.storage.local.remove(["groupId", "listId"]);
+          await ext.storage.local.remove(["server", "key", "groupId", "listId"]);
           groupId = listId = undefined;
           ext.action.setBadgeText({ text: "" });
           await show("welcome");
@@ -634,7 +709,9 @@ async function settingsView() {
 if (!ext.sidePanel && !ext.sidebarAction) document.documentElement.classList.add("popup");
 
 async function start() {
-  if (!(await getKey())) return show("welcome");
+  const { server, key } = await getAccount();
+  if (!key) return show("welcome");
+  if (!server) return show("server");
   try {
     await refresh();
   } catch (error) {

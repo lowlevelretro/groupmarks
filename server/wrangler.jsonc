@@ -6,7 +6,7 @@
     {
       "binding": "DB",
       "database_name": "groupmarks",
-      // Replace with the id printed by `npx wrangler d1 create groupmarks` before deploying.
+      // Placeholder for local use. scripts/deploy.js fills in the real one.
       "database_id": "00000000-0000-0000-0000-000000000000",
       "migrations_dir": "migrations"
     }

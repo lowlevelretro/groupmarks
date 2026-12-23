@@ -1,9 +1,6 @@
 // Copies extension/ into dist/chrome (also for Edge), dist/firefox and dist/safari with the right manifest.
-// Usage: npm run build                                  -> talks to the local server
-//        GROUPMARKS_SERVER=https://... npm run build    -> talks to the deployed server
 import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
-const server = new URL(process.env.GROUPMARKS_SERVER ?? "http://localhost:8787").origin;
 const { version } = JSON.parse(readFileSync("extension/version.json", "utf8"));
 const icons = { 16: "icons/16.png", 48: "icons/48.png", 128: "icons/128.png" };
 
@@ -15,8 +12,8 @@ const base = {
   icons,
   // "tabs" reads the current page's title and address when you save it.
   permissions: ["storage", "alarms", "tabs"],
-  host_permissions: [`${server.replace(/:\d+$/, "")}/*`],
   action: { default_title: "GroupMarks", default_icon: icons },
+  // No host permissions: the server allows any origin, and people choose their own server.
   // Set explicitly because Firefox's default would upgrade the local http server to https.
   content_security_policy: { extension_pages: "script-src 'self'; object-src 'none'" },
 };
@@ -64,6 +61,5 @@ for (const [browser, manifest] of Object.entries(manifests)) {
   cpSync("extension/src", `${out}/src`, { recursive: true });
   cpSync("extension/icons", `${out}/icons`, { recursive: true });
   writeFileSync(`${out}/manifest.json`, JSON.stringify(manifest, null, 2));
-  writeFileSync(`${out}/src/config.js`, `export const SERVER = ${JSON.stringify(server)};\n`);
 }
-console.log(`Built dist/chrome, dist/firefox and dist/safari for ${server}`);
+console.log("Built dist/chrome, dist/firefox and dist/safari");

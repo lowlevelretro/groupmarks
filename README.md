@@ -26,20 +26,71 @@ npm run build:safari   # also wraps dist/safari in dist/GroupMarks.app (needs Xc
 
 After changing the code, rebuild and reload the extension in each browser.
 
+The extension has no server built in. Under "Connect to a server", enter `localhost:8787`.
+
 Click the GroupMarks toolbar button to open the panel (a popup in Safari). Using two browsers gives you two people to test with.
 
 `npm test` runs the server tests. `npm run lint:firefox` checks the Firefox build.
 
-## Put it online
+## Run your own server
+
+The server runs on Cloudflare's free plan. One person in the group sets it up. Everyone else only needs the extension and an invite.
+
+**You need**
+
+- A free [Cloudflare account](https://dash.cloudflare.com/sign-up). You don't need a website or domain.
+- [Node.js](https://nodejs.org) 22 or later.
+- A copy of this project. On its GitHub page, choose Code, then Download ZIP, and unzip it.
+
+**Set it up**
+
+1. Open a terminal in the project folder (the one containing this README) and install the tools:
+
+   ```sh
+   npm install
+   ```
+
+2. Sign in to Cloudflare. This opens your browser, where you approve access:
+
+   ```sh
+   npx wrangler login
+   ```
+
+3. Put the server online:
+
+   ```sh
+   npm run deploy
+   ```
+
+   This creates the database, sets it up and publishes the server. If it's your first time using Workers, Cloudflare asks you to choose a name for your `workers.dev` address.
+
+   At the end it shows your address, such as `https://groupmarks.yourname.workers.dev`.
+
+4. Check it by opening that address in a browser with `/api/info` on the end. You should see `{"app":"groupmarks"}`. A new address can take a few minutes to work.
+
+5. In the extension, under "Connect to a server", enter your address and pick a name. Then create a group and choose Settings, "Invite someone". Invites include your server's address, so nobody else has to type it.
+
+**Use your own domain (optional)**
+
+If Cloudflare already manages your domain, pick a subdomain that isn't in use and run this in step 3 instead:
 
 ```sh
-npx wrangler login
-npx wrangler d1 create groupmarks   # paste the id into server/wrangler.jsonc
-npm run deploy                      # prints the server address
-GROUPMARKS_SERVER=https://<that address> npm run build
+npm run deploy -- --domain marks.example.com
 ```
 
-Then share `dist/chrome` and `dist/firefox`, or submit them to the browser stores. Permanent installs in Firefox need Mozilla's signature.
+It runs alongside any sites you already have on that domain. Choose the address before you invite people, because they would have to enter a new one in Settings if it changed.
+
+**Update it later**
+
+Get the latest copy of the project and run `npm install` and `npm run deploy` again. Your data is kept. If you downloaded a new ZIP and use your own domain, add `--domain` again.
+
+**If something goes wrong**
+
+`npm run deploy` can be run again safely after any failure.
+
+- **"Sign in to Cloudflare first":** repeat step 2.
+- **More than one Cloudflare account:** set `CLOUDFLARE_ACCOUNT_ID` to the one you want, then run step 3 again. The id is in the Cloudflare dashboard's address bar.
+- **"Couldn't find a GroupMarks server" in the extension:** check the address with step 4.
 
 ## How access works
 

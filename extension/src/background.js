@@ -1,9 +1,10 @@
-import { api, ext, getKey, setBadge } from "./api.js";
+import { api, ext, getAccount, setBadge } from "./api.js";
 
 const ALARM = "check-unread";
 
 async function checkUnread() {
-  if (!(await getKey())) return;
+  const { server, key } = await getAccount();
+  if (!server || !key) return;
   try {
     await setBadge(await api("GET", "/overview"));
   } catch {

@@ -75,6 +75,13 @@ test("rejects missing, malformed and unknown keys", async () => {
   await fails(401, newKey(), "GET", "/overview");
 });
 
+test("the server identifies itself and explains invite links", async () => {
+  assert.deepEqual(await ok(null, "GET", "/info"), { app: "groupmarks" });
+  const page = await fetch(BASE.replace("/api", "/join"));
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /invite/);
+});
+
 test("registering the same key twice keeps one identity", async () => {
   const again = await ok(ann.key, "POST", "/register", { name: "Someone else" });
   assert.deepEqual(again, { id: ann.id, name: "Ann" });

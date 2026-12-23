@@ -499,8 +499,19 @@ const routes = [
   ["DELETE", /^\/api\/comments\/(\d+)$/, deleteComment],
 ];
 
+// Shown to someone who clicks an invite link instead of pasting it. The code is in the part
+// after "#", which browsers never send, so it doesn't reach the server or its logs.
+const JOIN_PAGE = `<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width"><title>GroupMarks invite</title>
+<body style="font:16px/1.5 system-ui;max-width:32em;margin:15vh auto;padding:0 1em">
+<h1>You're invited to GroupMarks</h1>
+<p>Copy this page's full address, open the GroupMarks extension in your browser, and paste it
+where it asks for an invite.</p>`;
+
 async function handle(request, env) {
   const url = new URL(request.url);
+  // Lets the extension check an address before sending a key to it.
+  if (request.method === "GET" && url.pathname === "/api/info") return { app: "groupmarks" };
   const ctx = { env, db: env.DB, request, url, body: {} };
   if (request.method === "POST" || request.method === "PATCH") ctx.body = await readBody(request);
   if (request.method === "POST" && url.pathname === "/api/register") return register(ctx);
@@ -518,6 +529,11 @@ async function handle(request, env) {
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+    if (request.method === "GET" && new URL(request.url).pathname === "/join") {
+      return new Response(JOIN_PAGE, {
+        headers: { "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer" },
+      });
+    }
     try {
       return json(await handle(request, env));
     } catch (error) {
