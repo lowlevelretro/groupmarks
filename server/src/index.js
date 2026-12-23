@@ -2,6 +2,7 @@ const DAY = 24 * 60 * 60 * 1000;
 const INVITE_LIFETIME = 7 * DAY;
 const PAGE_SIZE = 50;
 const MAX_BODY = 32 * 1024;
+const KEY = /^gm_[A-Za-z0-9_-]{43}$/;
 
 // Any origin may call the API: access depends only on the bearer key, never on cookies.
 const CORS = {
@@ -12,9 +13,10 @@ const CORS = {
 };
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -59,13 +61,19 @@ async function readBody(request) {
 }
 
 async function keyHash(request) {
-  const match = /^Bearer (gm_[A-Za-z0-9_-]{43})$/.exec(request.headers.get("Authorization") ?? "");
-  if (!match) throw new HttpError(401, "Missing or malformed key.");
-  return sha256(match[1]);
+  const [scheme, key] = (request.headers.get("Authorization") ?? "").split(" ");
+  if (scheme !== "Bearer" || !KEY.test(key)) throw new HttpError(401, "Missing or malformed key.");
+  return sha256(key);
 }
 
 const findUser = (db, hash) =>
   db.prepare("SELECT id, name FROM users WHERE key_hash = ?").bind(hash).first();
+
+const keyChanged = () =>
+  new HttpError(401, "Key changed, use recovery key to reconnect.", "key_changed");
+
+const isReplaced = (db, hash) =>
+  db.prepare("SELECT 1 AS found FROM replaced_keys WHERE key_hash = ?").bind(hash).first();
 
 async function limit(env, request) {
   const { success } = await env.JOIN_LIMIT.limit({
@@ -124,11 +132,29 @@ async function register({ env, db, request, body }) {
   await limit(env, request);
   const hash = await keyHash(request);
   const name = text(body.name, "Name", 40);
+  if (await isReplaced(db, hash)) throw keyChanged();
   await db
     .prepare("INSERT INTO users (key_hash, name, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
     .bind(hash, name, Date.now())
     .run();
   return findUser(db, hash);
+}
+
+async function replaceKey({ db, user, request, body }) {
+  if (!KEY.test(body.key)) throw new HttpError(400, "The new key is malformed.");
+  const [oldHash, newHash] = [await keyHash(request), await sha256(body.key)];
+  if ((await findUser(db, newHash)) || (await isReplaced(db, newHash))) {
+    throw new HttpError(400, "The new key has already been used.");
+  }
+  const [, updated] = await db.batch([
+    db.prepare("INSERT OR IGNORE INTO replaced_keys VALUES (?, ?)").bind(oldHash, Date.now()),
+    // Matching the old key means that if two browsers do this at once, only one succeeds.
+    db
+      .prepare("UPDATE users SET key_hash = ? WHERE id = ? AND key_hash = ?")
+      .bind(newHash, user.id, oldHash),
+  ]);
+  if (!updated.meta.changes) throw keyChanged();
+  return { ok: true };
 }
 
 // Everything the panel needs to draw its menus, with unread counts per list.
@@ -477,6 +503,7 @@ async function deleteComment(ctx, id) {
 
 const routes = [
   ["GET", /^\/api\/overview$/, overview],
+  ["POST", /^\/api\/key$/, replaceKey],
   ["POST", /^\/api\/join$/, join],
   ["POST", /^\/api\/groups$/, createGroup],
   ["DELETE", /^\/api\/groups\/(\d+)$/, deleteGroup],
@@ -519,8 +546,13 @@ async function handle(request, env) {
   for (const [method, pattern, handler] of routes) {
     const match = method === request.method && pattern.exec(url.pathname);
     if (!match) continue;
-    ctx.user = await findUser(ctx.db, await keyHash(request));
-    if (!ctx.user) throw new HttpError(401, "This key isn't recognised.");
+    const hash = await keyHash(request);
+    ctx.user = await findUser(ctx.db, hash);
+    if (!ctx.user) {
+      throw (await isReplaced(ctx.db, hash))
+        ? keyChanged()
+        : new HttpError(401, "This key isn't recognised.");
+    }
     return handler(ctx, ...match.slice(1).map(Number));
   }
   throw new HttpError(404, "Not found.");
@@ -537,7 +569,7 @@ export default {
     try {
       return json(await handle(request, env));
     } catch (error) {
-      if (error instanceof HttpError) return json({ error: error.message }, error.status);
+      if (error instanceof HttpError) return json({ error: error.message, code: error.code }, error.status);
       console.error(error);
       return json({ error: "Something went wrong on the server." }, 500);
     }

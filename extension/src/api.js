@@ -2,7 +2,34 @@ export const ext = globalThis.browser ?? globalThis.chrome;
 
 // The account is one key on one server: { server: "https://...", key: "gm_..." }.
 export const getAccount = () => ext.storage.local.get(["server", "key"]);
-export const setAccount = ({ server, key }) => ext.storage.local.set({ server, key });
+export async function setAccount({ server, key }) {
+  await ext.storage.local.set({ server, key });
+  await ext.storage.local.remove("nextKey");
+}
+
+// The new key is stored before it is sent. If the reply gets lost, resumeKeyChange finds out
+// whether the server accepted it, so a dropped connection can't lock anyone out.
+export async function replaceKey() {
+  const { server } = await getAccount();
+  const nextKey = generateKey();
+  await ext.storage.local.set({ nextKey });
+  await api("POST", "/key", { key: nextKey });
+  await setAccount({ server, key: nextKey });
+}
+
+export async function resumeKeyChange() {
+  const { server, nextKey } = await ext.storage.local.get(["server", "nextKey"]);
+  if (!nextKey) return false;
+  const account = { server, key: nextKey };
+  try {
+    await api("GET", "/overview", undefined, account);
+  } catch (error) {
+    if (error.status === 401) return false;
+    throw error;
+  }
+  await setAccount(account);
+  return true;
+}
 
 // Turns what someone typed into an origin. Plain http is only allowed for this computer,
 // because the key would otherwise cross the network unencrypted.
@@ -64,9 +91,15 @@ export async function api(method, path, body, account) {
   if (!res.ok) {
     throw Object.assign(new Error(data.error ?? `Server error (${res.status}).`), {
       status: res.status,
+      code: data.code,
     });
   }
   return data;
+}
+
+export function setAlertBadge() {
+  ext.action.setBadgeBackgroundColor?.({ color: "#b4472e" });
+  return ext.action.setBadgeText({ text: "!" });
 }
 
 export function setBadge(overview) {

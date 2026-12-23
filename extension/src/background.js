@@ -1,4 +1,4 @@
-import { api, ext, getAccount, setBadge } from "./api.js";
+import { api, ext, getAccount, setAlertBadge, setBadge } from "./api.js";
 
 const ALARM = "check-unread";
 
@@ -7,7 +7,8 @@ async function checkUnread() {
   if (!server || !key) return;
   try {
     await setBadge(await api("GET", "/overview"));
-  } catch {
+  } catch (error) {
+    if (error.code === "key_changed") await setAlertBadge();
     // Offline or server down: keep the last badge and try again at the next alarm.
   }
 }

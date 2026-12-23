@@ -236,6 +236,23 @@ test("a removed member loses access, can't reuse a code, and stays credited", as
   await fails(400, ann.key, "DELETE", `/groups/${group.id}/members/${ann.id}`);
 });
 
+test("replacing a key keeps the person and retires the old key for good", async () => {
+  const oldKey = bob.key;
+  const attempts = [newKey(), newKey()];
+  await fails(400, oldKey, "POST", "/key", { key: "gm_short" });
+  await fails(400, oldKey, "POST", "/key", { key: ann.key });
+  const results = await Promise.all(attempts.map((key) => call(oldKey, "POST", "/key", { key })));
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 401]); // Only one can win.
+  bob.key = attempts[results.findIndex((r) => r.status === 200)];
+
+  const { user, groups } = await ok(bob.key, "GET", "/overview");
+  assert.deepEqual([user.id, groups.length], [bob.id, 1]);
+  const rejected = await call(oldKey, "GET", "/overview");
+  assert.deepEqual([rejected.status, rejected.data.code], [401, "key_changed"]);
+  await fails(401, oldKey, "POST", "/register", { name: "Thief" });
+  await fails(400, bob.key, "POST", "/key", { key: oldKey }); // Can't go back to it either.
+});
+
 test("deleting a group removes everything in it", async () => {
   await ok(ann.key, "DELETE", `/groups/${group.id}`);
   await fails(404, bob.key, "GET", `/lists/${list.id}/bookmarks`);

@@ -10,7 +10,10 @@ import {
   parseLink,
   parseServer,
   recoveryKey,
+  replaceKey,
+  resumeKeyChange,
   setAccount,
+  setAlertBadge,
   setBadge,
 } from "./api.js";
 
@@ -24,7 +27,7 @@ let overview;
 let groupId;
 let listId;
 let showArchived = false;
-let screen = "main"; // "welcome", "server", "main" or "settings"
+let screen = "main"; // "welcome", "server", "reconnect", "main" or "settings"
 
 // ---- Helpers ----
 
@@ -41,6 +44,10 @@ function h(tag, props, ...children) {
 }
 
 function showError(error) {
+  if (error.code === "key_changed" && screen !== "reconnect") {
+    reconnect().catch(showError);
+    return;
+  }
   // The open details cover the page, so the message has to appear inside them.
   const target = details.open ? detailsNotice : notice;
   target.textContent = error.message;
@@ -156,7 +163,7 @@ async function select(newGroupId, newListId) {
 let renderCount = 0;
 async function render() {
   const current = ++renderCount;
-  const views = { welcome: welcomeView, server: serverView, main: mainView, settings: settingsView };
+  const views = { welcome: welcomeView, server: serverView, reconnect: reconnectView, main: mainView, settings: settingsView };
   const content = await views[screen]();
   // A slower, older render must not replace a newer one.
   if (current === renderCount) app.replaceChildren(...content.filter(Boolean));
@@ -180,7 +187,6 @@ function welcomeView() {
   const inviteName = nameField();
   const server = serverField();
   const serverName = nameField();
-  const recovery = field("Recovery key", { autocomplete: "off", type: "password" });
 
   async function register(address, name) {
     const account = { server: address, key: newKey };
@@ -211,20 +217,41 @@ function welcomeView() {
       serverName,
       h("button", { type: "submit" }, "Connect"),
     ),
-    form(
-      async () => {
-        const { server: address, secret } = parseLink(recovery.value, KEY, "recovery key");
-        const account = { server: address, key: secret };
-        await checkServer(address);
-        await api("GET", "/overview", undefined, account);
-        await signIn(account);
-      },
-      h("h2", {}, "I already use GroupMarks in another browser"),
-      recovery,
-      h("button", { type: "submit" }, "Use this key"),
-    ),
+    recoveryForm("I already use GroupMarks in another browser"),
   ];
 }
+
+function recoveryForm(heading) {
+  const recovery = field("Recovery key", { autocomplete: "off", type: "password" });
+  return form(
+    async () => {
+      const { server, secret } = parseLink(recovery.value, KEY, "recovery key");
+      const account = { server, key: secret };
+      await checkServer(server);
+      await api("GET", "/overview", undefined, account);
+      await signIn(account);
+    },
+    h("h2", {}, heading),
+    recovery,
+    h("button", { type: "submit" }, "Use this key"),
+  );
+}
+
+// The key was replaced: either from another browser, or here just before the connection dropped.
+async function reconnect() {
+  if (await resumeKeyChange()) return refresh();
+  details.close();
+  notice.hidden = true;
+  setAlertBadge();
+  await show("reconnect");
+}
+
+const reconnectView = () => [
+  h("h1", {}, "Key changed, use recovery key to reconnect"),
+  h("p", {}, "Your key was replaced from another browser. There, open Settings and choose Copy recovery key, then paste it here."),
+  recoveryForm("New recovery key"),
+  h("div", {}, signOutBtn()),
+];
 
 async function signIn(account, newGroupId) {
   await setAccount(account);
@@ -647,6 +674,14 @@ function inviteBox(group) {
   return box;
 }
 
+const signOutBtn = () =>
+  confirmBtn("Sign out of this browser", "Saved your key? Sign out", async () => {
+    await ext.storage.local.remove(["server", "key", "nextKey", "groupId", "listId"]);
+    groupId = listId = undefined;
+    ext.action.setBadgeText({ text: "" });
+    await show("welcome");
+  });
+
 async function settingsView() {
   const group = currentGroup();
   const members = group ? await api("GET", `/groups/${group.id}/members`) : [];
@@ -691,15 +726,17 @@ async function settingsView() {
       h("h2", {}, `You are ${overview.user.name}`),
       h("p", { className: "muted" },
         "Your recovery key signs you in on another browser. Keep it somewhere safe and never share it: ",
-        "anyone who has it can post as you, and it can't be replaced if you lose it."),
+        "anyone who has it can post as you. If it leaks, replace it. If you lose it, it can't be recovered."),
       h("div", { className: "row" }, copyBtn("Copy recovery key", recoveryKey(account))),
       h("div", {},
-        confirmBtn("Sign out of this browser", "Saved your key? Sign out", async () => {
-          await ext.storage.local.remove(["server", "key", "groupId", "listId"]);
-          groupId = listId = undefined;
-          ext.action.setBadgeText({ text: "" });
-          await show("welcome");
-        }))),
+        confirmBtn("Replace my key", "Sign out my other browsers?", async () => {
+          await replaceKey();
+          await render();
+          app.querySelector("#key-replaced").hidden = false;
+        })),
+      h("p", { id: "key-replaced", role: "status", hidden: true },
+        "Key replaced. Copy the new recovery key above, save it, and paste it into your other browsers."),
+      h("div", {}, signOutBtn())),
   ];
 }
 
@@ -716,6 +753,7 @@ async function start() {
     await refresh();
   } catch (error) {
     showError(error);
+    if (error.code === "key_changed") return;
     app.replaceChildren(
       btn("Try again", async () => {
         await start();
