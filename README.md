@@ -69,11 +69,13 @@ The server runs on Cloudflare's free plan. One person in the group sets it up. E
 
    This creates the database, sets it up and publishes the server. If it's your first time using Workers, Cloudflare asks you to choose a name for your `workers.dev` address.
 
-   At the end it shows your address, such as `https://groupmarks.yourname.workers.dev`.
+   At the end it shows your address, such as `https://groupmarks.yourname.workers.dev`, and a one-time **admin code**. Keep the code for step 6.
 
 4. Check it by opening that address in a browser with `/api/info` on the end. You should see `{"app":"groupmarks"}`. A new address can take a few minutes to work.
 
 5. In the extension, under "Connect to a server", enter your address and pick a name. Then create a group and choose Settings, "Invite someone". Invites include your server's address, so nobody else has to type it.
+
+6. Make yourself the admin: in Settings, choose "I have an admin code" and paste the code from step 3. It works once, within 24 hours. If it runs out, `npm run admin` makes a new one.
 
 **Use your own domain (optional)**
 
@@ -84,6 +86,34 @@ npm run deploy -- --domain marks.example.com
 ```
 
 It runs alongside any sites you already have on that domain. Choose the address before you invite people, because they would have to enter a new one in Settings if it changed.
+
+**Manage it**
+
+Admins have a "Manage server" button in Settings. It shows who has joined, when they were last active and how much they've added, and every group and list. You can delete any of them, make other people admins, and download a backup. It doesn't show you the links and comments in other people's groups.
+
+If you lose your key, connect again under a new name and run `npm run admin` for a new code.
+
+**Back it up**
+
+Use "Download backup" under "Manage server", or run:
+
+```sh
+npm run backup
+```
+
+This saves everything to a file in the project folder. The file contains everyone's links and comments, so keep it somewhere private.
+
+**Restore a backup, or move to another server**
+
+Restoring only works on a new, empty server, so it can't overwrite anything. Before anyone connects to the new server, run:
+
+```sh
+npm run restore -- groupmarks-backup-2026-12-23.json
+```
+
+Use your own file's name. Everyone's keys keep working, and admins stay admins. If the address changed, each person enters the new one in Settings, under Server. Invites that nobody had used need sending again.
+
+To undo a recent mistake on the same server, Cloudflare can also turn the database back to an earlier time. See [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/).
 
 **Update it later**
 
@@ -105,6 +135,7 @@ Get the latest copy of the project and run `npm install` and `npm run deploy` ag
 - If a key leaks, "Replace my key" in Settings retires it at once. Your other browsers then need the new recovery key. Whoever has the leaked key can do this too, so act quickly.
 - "Delete my account" in Settings removes a person's links and comments everywhere, the lists they created, and the groups they own. Lists made before this was added count as the group owner's.
 - Anyone who can reach the server can register and start their own group, but can see only the groups they belong to.
+- The server's admins can see everyone's name and activity, and delete accounts, groups and lists. Admin rights need a code that only someone with the server's Cloudflare account can make.
 - Whoever runs the server can read the bookmarks and comments, which aren't end-to-end encrypted.
 
 ## License

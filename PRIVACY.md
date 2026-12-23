@@ -5,7 +5,7 @@ GroupMarks sends your data only to the GroupMarks server you choose. The develop
 **What is sent**
 
 - The name you pick, and a randomly generated key that identifies you.
-- What you add or do in your groups: links, titles, descriptions, comments, thumbs up, archived links, and when you last viewed a list.
+- What you add or do in your groups: links, titles, descriptions, comments, thumbs up, archived links, which links you've opened, and when you last viewed a list or used GroupMarks.
 
 A page's address and title are sent only when you save it. Your browsing history is not collected.
 
@@ -20,6 +20,7 @@ GroupMarks' use of information received from Chrome's extension APIs follows the
 **Who can see it**
 
 - Members of your group see your name, links, comments and thumbs up.
+- The server's admins see your name, when you joined and were last active, how much you've added, and the names of your groups and lists. They can download a backup of everything on the server.
 - Whoever runs the server, and their hosting provider, can read everything stored on it except your key, which is stored only as a hash. Like any website, the server also receives your IP address.
 
 **Where it's kept**

@@ -2,10 +2,11 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BACKUP_TABLES, restoreSql } from "../src/backup.js";
 
 const PORT = 8799;
 const BASE = `http://127.0.0.1:${PORT}/api`;
@@ -84,7 +85,7 @@ test("the server identifies itself and explains invite links", async () => {
 
 test("registering the same key twice keeps one identity", async () => {
   const again = await ok(ann.key, "POST", "/register", { name: "Someone else" });
-  assert.deepEqual(again, { id: ann.id, name: "Ann" });
+  assert.deepEqual(again, { id: ann.id, name: "Ann", isAdmin: false });
 });
 
 test("an invite admits exactly one person", async () => {
@@ -314,6 +315,98 @@ test("replacing a key keeps the person and retires the old key for good", async 
   assert.deepEqual([rejected.status, rejected.data.code], [401, "key_changed"]);
   await fails(401, oldKey, "POST", "/register", { name: "Thief" });
   await fails(400, bob.key, "POST", "/key", { key: oldKey }); // Can't go back to it either.
+});
+
+const execute = (sql, dir = state) =>
+  JSON.parse(
+    execFileSync(wrangler, ["d1", "execute", "groupmarks", "--local", "--json", "--command", sql,
+      "--config", "server/wrangler.jsonc", "--persist-to", dir], { encoding: "utf8" }),
+  )[0].results;
+
+function adminCode(expires = Date.now() + 60_000) {
+  const code = randomBytes(16).toString("hex");
+  const hash = createHash("sha256").update(code).digest("hex");
+  execute(`INSERT INTO admin_codes VALUES ('${hash}', ${expires})`);
+  return code;
+}
+
+test("an admin code works once, and only admins can manage the server", async () => {
+  const mod = await person("Mod");
+  const routes = [
+    ["GET", "/admin/server"],
+    ["GET", "/admin/backup"],
+    ["DELETE", `/admin/people/${mod.id}`],
+    ["POST", `/admin/people/${mod.id}/admin`],
+    ["DELETE", `/admin/people/${ann.id}/admin`],
+    ["DELETE", `/admin/groups/${group.id}`],
+    ["DELETE", `/admin/lists/${list.id}`],
+  ];
+  for (const route of routes) await fails(403, mod.key, ...route);
+
+  await fails(404, mod.key, "POST", "/admin/claim", { code: adminCode(Date.now() - 1) });
+  const code = adminCode();
+  await fails(404, mod.key, "POST", "/admin/claim", { code: code.replace(/./, (c) => (c === "0" ? "1" : "0")) });
+  const claims = await Promise.all([ann, mod].map((p) => call(p.key, "POST", "/admin/claim", { code })));
+  assert.deepEqual(claims.map((r) => r.status).sort(), [200, 404]);
+  const [admin, other] = claims[0].status === 200 ? [ann, mod] : [mod, ann];
+  assert.equal((await ok(admin.key, "GET", "/overview")).user.isAdmin, true);
+  await fails(403, other.key, "GET", "/admin/server");
+
+  const { people, groups } = await ok(admin.key, "GET", "/admin/server");
+  assert.ok(people.find((p) => p.id === bob.id).lastActive);
+  const team = groups.find((g) => g.id === group.id);
+  assert.deepEqual([team.owner, team.members], ["Ann", 2]);
+  assert.ok(team.lists.find((l) => l.id === list.id).links > 0);
+  assert.ok(!JSON.stringify({ people, groups }).includes("https://")); // Counts only, no links.
+
+  await fails(400, admin.key, "DELETE", `/admin/people/${admin.id}/admin`); // The last admin stays.
+  await ok(admin.key, "POST", `/admin/people/${other.id}/admin`);
+  await fails(400, admin.key, "DELETE", `/admin/people/${other.id}`);
+  await ok(admin.key, "DELETE", `/admin/people/${mod.id}/admin`).catch(() => {});
+  if (admin === mod) await fails(403, mod.key, "GET", "/admin/server");
+  await ok(ann.key, "DELETE", `/admin/people/${mod.id}`);
+  await fails(401, mod.key, "GET", "/overview");
+
+  const temp = await person("Temp");
+  const theirs = await ok(temp.key, "POST", "/groups", { name: "Temp group" });
+  const [first] = (await ok(temp.key, "GET", "/overview")).groups[0].lists;
+  await ok(ann.key, "DELETE", `/admin/lists/${first.id}`);
+  assert.equal((await ok(temp.key, "GET", "/overview")).groups[0].lists.length, 0);
+  await ok(ann.key, "DELETE", `/admin/groups/${theirs.id}`);
+  assert.equal((await ok(temp.key, "GET", "/overview")).groups.length, 0);
+  await ok(ann.key, "DELETE", `/admin/people/${temp.id}`);
+});
+
+test("a backup restores to an identical server", async () => {
+  await ok(bob.key, "POST", `/lists/${list.id}/bookmarks`, {
+    url: "https://quote.test",
+    title: "It's; a \"test\" -- 日本語 🎉",
+    note: "line one\nline two;",
+  });
+  const saved = await ok(ann.key, "GET", "/admin/backup");
+  assert.deepEqual(Object.keys(saved.tables), BACKUP_TABLES);
+  // Every table is either in the backup or left out on purpose, so a new one can't be forgotten.
+  const tables = execute("SELECT name FROM sqlite_master WHERE type = 'table'").map((t) => t.name);
+  const skipped = ["invites", "admin_codes", "d1_migrations"];
+  assert.deepEqual(
+    tables.filter((t) => !/^(sqlite_|_cf_)/.test(t) && !skipped.includes(t)).sort(),
+    [...BACKUP_TABLES].sort(),
+  );
+
+  const copy = mkdtempSync(join(tmpdir(), "groupmarks-restore-"));
+  try {
+    const to = ["--local", "--config", "server/wrangler.jsonc", "--persist-to", copy];
+    execFileSync(wrangler, ["d1", "migrations", "apply", "groupmarks", ...to], { env: { ...process.env, CI: "1" } });
+    writeFileSync(join(copy, "restore.sql"), restoreSql(saved));
+    execFileSync(wrangler, ["d1", "execute", "groupmarks", "--yes", "--file", join(copy, "restore.sql"), ...to]);
+    for (const table of ["users", "members", "bookmarks", "comments", "opened"]) {
+      assert.deepEqual(execute(`SELECT * FROM ${table}`, copy), saved.tables[table], table);
+    }
+  } finally {
+    rmSync(copy, { recursive: true, force: true });
+  }
+  assert.throws(() => restoreSql({ app: "other" }), /isn't a GroupMarks backup/);
+  assert.throws(() => restoreSql({ ...saved, tables: { users: [{ "id) --": 1 }] } }), /column/);
 });
 
 test("deleting an account removes that person's things everywhere, and nobody else's", async () => {

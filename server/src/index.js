@@ -1,6 +1,9 @@
+import { BACKUP_TABLES, backupFile } from "./backup.js";
+
 const DAY = 24 * 60 * 60 * 1000;
 const INVITE_LIFETIME = 7 * DAY;
 const PAGE_SIZE = 50;
+const ACTIVE_STEP = 60 * 60 * 1000; // Record activity at most hourly, to save writes.
 const MAX_BODY = 32 * 1024;
 const KEY = /^gm_[A-Za-z0-9_-]{43}$/;
 
@@ -67,7 +70,7 @@ async function keyHash(request) {
 }
 
 const findUser = (db, hash) =>
-  db.prepare("SELECT id, name FROM users WHERE key_hash = ?").bind(hash).first();
+  db.prepare("SELECT id, name, is_admin, last_active FROM users WHERE key_hash = ?").bind(hash).first();
 
 const keyChanged = () =>
   new HttpError(401, "Key changed, use recovery key to reconnect.", "key_changed");
@@ -128,6 +131,8 @@ async function getBookmark({ db, user }, id) {
   return bookmark;
 }
 
+const publicUser = ({ id, name, is_admin }) => ({ id, name, isAdmin: !!is_admin });
+
 async function register({ env, db, request, body }) {
   await limit(env, request);
   const hash = await keyHash(request);
@@ -137,7 +142,7 @@ async function register({ env, db, request, body }) {
     .prepare("INSERT INTO users (key_hash, name, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
     .bind(hash, name, Date.now())
     .run();
-  return findUser(db, hash);
+  return publicUser(await findUser(db, hash));
 }
 
 async function replaceKey({ db, user, request, body }) {
@@ -186,7 +191,7 @@ async function accountSummary({ db, user }) {
 
 // One transaction. Foreign keys remove whatever hangs off each row: a group's lists, a list's
 // links, a link's comments, and this person's memberships, thumbs up, archive and read markers.
-async function deleteAccount({ db, user }) {
+async function deleteUser(db, id) {
   await db.batch(
     [
       "DELETE FROM groups WHERE owner_id = ?",
@@ -194,9 +199,117 @@ async function deleteAccount({ db, user }) {
       "DELETE FROM bookmarks WHERE user_id = ?",
       "DELETE FROM comments WHERE user_id = ?",
       "DELETE FROM users WHERE id = ?",
-    ].map((sql) => db.prepare(sql).bind(user.id)),
+    ].map((sql) => db.prepare(sql).bind(id)),
   );
   return { ok: true };
+}
+
+const deleteAccount = ({ db, user }) => deleteUser(db, user.id);
+
+// ---- Admin ----
+// Admins see who is on the server and how much they've added, but not the links and comments.
+
+const adminOnly =
+  (handler) =>
+  (ctx, ...args) => {
+    if (!ctx.user.is_admin) throw new HttpError(403, "Only a server admin can do that.");
+    return handler(ctx, ...args);
+  };
+
+async function claimAdmin({ env, db, user, request, body }) {
+  await limit(env, request);
+  const hash = await sha256(text(body.code, "Admin code", 100).toLowerCase());
+  const [updated] = await db.batch([
+    db
+      .prepare(
+        `UPDATE users SET is_admin = 1 WHERE id = ?
+         AND EXISTS (SELECT 1 FROM admin_codes WHERE code_hash = ? AND expires_at > ?)`,
+      )
+      .bind(user.id, hash, Date.now()),
+    db.prepare("DELETE FROM admin_codes WHERE code_hash = ?").bind(hash),
+  ]);
+  if (!updated.meta.changes) throw new HttpError(404, "That admin code is wrong, expired, or already used.");
+  return { ok: true };
+}
+
+async function serverSummary({ db }) {
+  const [people, groups, lists] = await db.batch([
+    db.prepare(
+      `SELECT u.id, u.name, u.is_admin, u.created_at, u.last_active,
+         (SELECT COUNT(*) FROM bookmarks WHERE user_id = u.id) AS links,
+         (SELECT COUNT(*) FROM comments WHERE user_id = u.id) AS comments
+       FROM users u ORDER BY u.id`,
+    ),
+    db.prepare(
+      `SELECT g.id, g.name, u.name AS owner,
+         (SELECT COUNT(*) FROM members WHERE group_id = g.id) AS members
+       FROM groups g JOIN users u ON u.id = g.owner_id ORDER BY g.id`,
+    ),
+    db.prepare(
+      `SELECT l.id, l.group_id, l.name,
+         (SELECT COUNT(*) FROM bookmarks WHERE list_id = l.id) AS links
+       FROM lists l ORDER BY l.id`,
+    ),
+  ]);
+  return {
+    people: people.results.map((p) => ({
+      id: p.id,
+      name: p.name,
+      isAdmin: !!p.is_admin,
+      joinedAt: p.created_at,
+      lastActive: p.last_active,
+      links: p.links,
+      comments: p.comments,
+    })),
+    groups: groups.results.map((g) => ({
+      ...g,
+      lists: lists.results
+        .filter((l) => l.group_id === g.id)
+        .map(({ id, name, links }) => ({ id, name, links })),
+    })),
+  };
+}
+
+async function findPerson(db, id) {
+  const person = await db.prepare("SELECT id, is_admin FROM users WHERE id = ?").bind(id).first();
+  if (!person) throw new HttpError(404, "Person not found.");
+  return person;
+}
+
+async function adminDeletePerson({ db }, id) {
+  if ((await findPerson(db, id)).is_admin) {
+    throw new HttpError(400, "Admins can't be deleted here. Remove them as an admin first.");
+  }
+  return deleteUser(db, id);
+}
+
+async function addAdmin({ db }, id) {
+  await findPerson(db, id);
+  await db.prepare("UPDATE users SET is_admin = 1 WHERE id = ?").bind(id).run();
+  return { ok: true };
+}
+
+async function removeAdmin({ db }, id) {
+  // Checked and changed in one statement, so two admins can't remove each other at once.
+  const { meta } = await db
+    .prepare(
+      `UPDATE users SET is_admin = 0 WHERE id = ? AND is_admin = 1
+       AND (SELECT COUNT(*) FROM users WHERE is_admin = 1) > 1`,
+    )
+    .bind(id)
+    .run();
+  if (!meta.changes) throw new HttpError(400, "A server needs at least one admin.");
+  return { ok: true };
+}
+
+const adminDelete = (table) => async ({ db }, id) => {
+  await db.prepare(`DELETE FROM ${table} WHERE id = ?`).bind(id).run();
+  return { ok: true };
+};
+
+async function backup({ db }) {
+  const results = await db.batch(BACKUP_TABLES.map((table) => db.prepare(`SELECT * FROM ${table}`)));
+  return backupFile(results.map((r) => r.results));
 }
 
 // Everything the panel needs to draw its menus, with unread counts per list.
@@ -232,7 +345,7 @@ async function overview({ db, user }) {
       .bind(user.id),
   ]);
   return {
-    user,
+    user: publicUser(user),
     groups: groups.results.map((g) => ({
       id: g.id,
       name: g.name,
@@ -604,6 +717,14 @@ const routes = [
   ["GET", /^\/api\/account$/, accountSummary],
   ["PATCH", /^\/api\/account$/, renameUser],
   ["DELETE", /^\/api\/account$/, deleteAccount],
+  ["POST", /^\/api\/admin\/claim$/, claimAdmin],
+  ["GET", /^\/api\/admin\/server$/, adminOnly(serverSummary)],
+  ["GET", /^\/api\/admin\/backup$/, adminOnly(backup)],
+  ["DELETE", /^\/api\/admin\/people\/(\d+)$/, adminOnly(adminDeletePerson)],
+  ["POST", /^\/api\/admin\/people\/(\d+)\/admin$/, adminOnly(addAdmin)],
+  ["DELETE", /^\/api\/admin\/people\/(\d+)\/admin$/, adminOnly(removeAdmin)],
+  ["DELETE", /^\/api\/admin\/groups\/(\d+)$/, adminOnly(adminDelete("groups"))],
+  ["DELETE", /^\/api\/admin\/lists\/(\d+)$/, adminOnly(adminDelete("lists"))],
   ["POST", /^\/api\/join$/, join],
   ["POST", /^\/api\/groups$/, createGroup],
   ["PATCH", /^\/api\/groups\/(\d+)$/, renameGroup],
@@ -656,6 +777,9 @@ async function handle(request, env) {
       throw (await isReplaced(ctx.db, hash))
         ? keyChanged()
         : new HttpError(401, "This key isn't recognised.");
+    }
+    if (Date.now() - (ctx.user.last_active ?? 0) > ACTIVE_STEP) {
+      await ctx.db.prepare("UPDATE users SET last_active = ? WHERE id = ?").bind(Date.now(), ctx.user.id).run();
     }
     return handler(ctx, ...match.slice(1).map(Number));
   }

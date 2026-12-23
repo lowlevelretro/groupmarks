@@ -3,33 +3,13 @@
 //   npm run deploy -- --domain marks.example.com    -> your own address, if Cloudflare runs its DNS
 //   npm run deploy -- --check                       -> only prints the settings, changes nothing
 // Your settings are kept in server/wrangler.deploy.json, which git ignores.
-import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
+import { CONFIG, connect, createAdminCode, DATABASE, fail, requireLogin, wrangler } from "./server.js";
 
-const CONFIG = "server/wrangler.deploy.json";
-const DATABASE = "groupmarks";
 const { domain: newDomain, check } = parseArgs({
   options: { domain: { type: "string" }, check: { type: "boolean" } },
 }).values;
-
-function fail(message) {
-  console.error(`\n${message}`);
-  process.exit(1);
-}
-
-function wrangler(args, capture = false) {
-  const output = capture ? "pipe" : "inherit";
-  try {
-    return execFileSync(process.execPath, ["node_modules/wrangler/bin/wrangler.js", ...args], {
-      encoding: "utf8",
-      stdio: ["inherit", output, output],
-    });
-  } catch (error) {
-    if (capture) console.error(error.stdout, error.stderr);
-    fail(`This step failed: wrangler ${args.join(" ")}\nFix the problem above, then run this again.`);
-  }
-}
 
 function databaseId() {
   const find = () =>
@@ -59,9 +39,7 @@ if (check) {
   process.exit();
 }
 
-if (!JSON.parse(wrangler(["whoami", "--json"], true)).loggedIn) {
-  fail("Sign in to Cloudflare first: npx wrangler login");
-}
+requireLogin();
 config.d1_databases[0].database_id = databaseId();
 writeFileSync(CONFIG, `${JSON.stringify(config, null, 2)}\n`);
 wrangler(["d1", "migrations", "apply", DATABASE, "--remote", "--config", CONFIG]);
@@ -71,3 +49,6 @@ console.log(
     ? `\nDone. Your server address is ${domain} (a new address can take a few minutes to work).`
     : "\nDone. Your server address is the workers.dev one shown above.",
 );
+
+const database = connect();
+if (!database.query("SELECT COUNT(*) AS n FROM users WHERE is_admin = 1")[0].n) createAdminCode(database);

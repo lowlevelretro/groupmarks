@@ -29,7 +29,7 @@ let groupId;
 let listId;
 let showArchived = false;
 let oldestLoaded; // Id of the last link loaded by scrolling, so a refresh can load as far again.
-let screen = "main"; // "welcome", "server", "reconnect", "main" or "settings"
+let screen = "main"; // "welcome", "server", "reconnect", "main", "settings" or "manage"
 
 // ---- Helpers ----
 
@@ -161,6 +161,9 @@ const currentGroup = () => overview.groups.find((g) => g.id === groupId);
 
 async function loadOverview() {
   overview = await api("GET", "/overview");
+  for (const { lists } of overview.groups) {
+    lists.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+  }
   const saved = await ext.storage.local.get(["groupId", "listId"]);
   groupId ??= saved.groupId;
   listId ??= saved.listId;
@@ -187,7 +190,7 @@ async function select(newGroupId, newListId) {
 let renderCount = 0;
 async function render() {
   const current = ++renderCount;
-  const views = { welcome: welcomeView, server: serverView, reconnect: reconnectView, main: mainView, settings: settingsView };
+  const views = { welcome: welcomeView, server: serverView, reconnect: reconnectView, main: mainView, settings: settingsView, manage: manageView };
   const content = await views[screen]();
   // A slower, older render must not replace a newer one.
   if (current === renderCount) app.replaceChildren(...content.filter(Boolean));
@@ -854,7 +857,9 @@ async function settingsView() {
       h("h2", {}, "Server"),
       h("p", {}, account.server),
       h("p", { className: "muted" }, "If your server moves, enter its new address here. You keep the same key."),
-      changeServerForm()),
+      changeServerForm(),
+      h("div", {},
+        overview.user.isAdmin ? btn("Manage server", () => show("manage")) : adminCodeBox())),
     h("section", { className: "card stack" },
       h("h2", {}, `You are ${overview.user.name}`),
       renameBox("Change my name", overview.user.name, (name) => api("PATCH", "/account", { name }), 40),
@@ -872,6 +877,86 @@ async function settingsView() {
         "Key replaced. Copy the new recovery key above, save it, and paste it into your other browsers."),
       h("div", {}, signOutBtn()),
       deleteAccountBox()),
+  ];
+}
+
+// ---- Managing a server ----
+
+function adminCodeBox() {
+  const box = h("div", {});
+  const open = btn("I have an admin code", async () => {
+    const code = field("Admin code", { autocomplete: "off" });
+    box.replaceChildren(
+      form(
+        async () => {
+          await api("POST", "/admin/claim", { code: code.value });
+          await loadOverview();
+          await show("manage");
+        },
+        h("div", { className: "row" }, code, submit("Use"),
+          btn("Cancel", async () => box.replaceChildren(open))),
+      ),
+    );
+    code.focus();
+  }, "link");
+  box.append(open);
+  return box;
+}
+
+async function downloadBackup() {
+  const data = JSON.stringify(await api("GET", "/admin/backup"));
+  const url = URL.createObjectURL(new Blob([data], { type: "application/json" }));
+  h("a", { href: url, download: `groupmarks-backup-${new Date().toISOString().slice(0, 10)}.json` }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+async function manageView() {
+  const { people, groups } = await api("GET", "/admin/server");
+  const { server } = await getAccount();
+  const act = (method, path) => async () => {
+    await api(method, path);
+    await loadOverview();
+    await show(overview.user.isAdmin ? "manage" : "settings");
+  };
+  const person = (p) =>
+    h("div", {},
+      h("div", {}, p.name,
+        h("span", { className: "muted" },
+          [p.isAdmin && " admin", p.id === overview.user.id && " you"].filter(Boolean).join(","))),
+      h("p", { className: "muted" },
+        `Joined ${dateOf(p.joinedAt)}, ${p.lastActive ? `active ${when(p.lastActive)}` : "not active recently"}, `,
+        `${count(p.links, "link")}, ${count(p.comments, "comment")}`),
+      h("div", { className: "actions" },
+        p.isAdmin
+          ? confirmBtn("Remove as admin", `Stop ${p.name} managing this server?`, act("DELETE", `/admin/people/${p.id}/admin`))
+          : [
+              confirmBtn("Make admin", `Let ${p.name} manage this whole server?`, act("POST", `/admin/people/${p.id}/admin`)),
+              confirmBtn("Delete account", "Delete them, their groups, lists and links?", act("DELETE", `/admin/people/${p.id}`)),
+            ]));
+  const group = (g) =>
+    h("div", {},
+      h("div", {}, g.name),
+      h("p", { className: "muted" }, `Owned by ${g.owner}, ${count(g.members, "member")}`),
+      g.lists.map((l) =>
+        h("div", { className: "row spread" },
+          h("span", {}, l.name, h("span", { className: "muted" }, ` ${count(l.links, "link")}`)),
+          confirmBtn("Delete list", "Delete it for everyone?", act("DELETE", `/admin/lists/${l.id}`)))),
+      confirmBtn("Delete group", `Delete "${g.name}" for everyone?`, act("DELETE", `/admin/groups/${g.id}`)));
+
+  return [
+    h("div", { className: "row spread" },
+      h("h1", {}, "Manage server"),
+      btn("Back", () => show("settings"))),
+    h("p", { className: "muted" }, server),
+    h("section", { className: "card stack" },
+      h("h2", {}, "Backup"),
+      h("p", { className: "muted" },
+        "Saves everything on this server to a file. It contains everyone's links and comments, so keep it private."),
+      h("div", {}, btn("Download backup", downloadBackup))),
+    h("section", { className: "card stack" }, h("h2", {}, `People (${people.length})`), people.map(person)),
+    h("section", { className: "card stack" },
+      h("h2", {}, `Groups (${groups.length})`),
+      groups.length ? groups.map(group) : h("p", { className: "muted" }, "No groups yet.")),
   ];
 }
 
