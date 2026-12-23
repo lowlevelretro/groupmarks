@@ -13,6 +13,8 @@ A page's address and title are sent only when you save it. Your browsing history
 
 Only to show your group's shared bookmarks and comments. It isn't sold, used for advertising, or passed to anyone else by the extension. There are no ads, analytics or tracking.
 
+GroupMarks' use of information received from Chrome's extension APIs follows the [Chrome Web Store User Data Policy](https://developer.chrome.com/docs/webstore/program-policies/limited-use), including the Limited Use requirements.
+
 **Who can see it**
 
 - Members of your group see your name, links, comments and thumbs up.
