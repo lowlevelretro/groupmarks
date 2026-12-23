@@ -1,5 +1,10 @@
 # GroupMarks
 
+> [!WARNING]
+> - This project was written with AI.
+> - It has not been independently reviewed, including for security.
+> - Use it at your own risk, and don't store anything sensitive in it.
+
 Bookmarks shared with a group, showing who added each one, with comments. They stay separate from your browser's own bookmarks.
 
 - `extension/`: the browser extension (Chrome, Edge, Firefox, Safari), plain JavaScript
