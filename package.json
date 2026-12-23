@@ -1,6 +1,7 @@
 {
   "name": "groupmarks",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "npm run db:local && wrangler dev --config server/wrangler.jsonc --port 8787",

@@ -104,3 +104,7 @@ Get the latest copy of the project and run `npm install` and `npm run deploy` ag
 - A lost key can't be recovered. Copy it from Settings.
 - Anyone who can reach the server can register and start their own group, but can see only the groups they belong to.
 - Whoever runs the server can read the bookmarks and comments, which aren't end-to-end encrypted.
+
+## License
+
+[MIT](LICENSE)
