@@ -904,10 +904,8 @@ function adminCodeBox() {
 }
 
 async function downloadBackup() {
-  const data = JSON.stringify(await api("GET", "/admin/backup"));
-  const url = URL.createObjectURL(new Blob([data], { type: "application/json" }));
-  h("a", { href: url, download: `groupmarks-backup-${new Date().toISOString().slice(0, 10)}.json` }).click();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  const { path } = await api("POST", "/admin/backup-link");
+  await ext.tabs.create({ url: (await getAccount()).server + path });
 }
 
 async function manageView() {

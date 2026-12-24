@@ -335,6 +335,7 @@ test("an admin code works once, and only admins can manage the server", async ()
   const routes = [
     ["GET", "/admin/server"],
     ["GET", "/admin/backup"],
+    ["POST", "/admin/backup-link"],
     ["DELETE", `/admin/people/${mod.id}`],
     ["POST", `/admin/people/${mod.id}/admin`],
     ["DELETE", `/admin/people/${ann.id}/admin`],
@@ -387,7 +388,7 @@ test("a backup restores to an identical server", async () => {
   assert.deepEqual(Object.keys(saved.tables), BACKUP_TABLES);
   // Every table is either in the backup or left out on purpose, so a new one can't be forgotten.
   const tables = execute("SELECT name FROM sqlite_master WHERE type = 'table'").map((t) => t.name);
-  const skipped = ["invites", "admin_codes", "d1_migrations"];
+  const skipped = ["invites", "admin_codes", "backup_links", "d1_migrations"];
   assert.deepEqual(
     tables.filter((t) => !/^(sqlite_|_cf_)/.test(t) && !skipped.includes(t)).sort(),
     [...BACKUP_TABLES].sort(),
@@ -407,6 +408,27 @@ test("a backup restores to an identical server", async () => {
   }
   assert.throws(() => restoreSql({ app: "other" }), /isn't a GroupMarks backup/);
   assert.throws(() => restoreSql({ ...saved, tables: { users: [{ "id) --": 1 }] } }), /column/);
+});
+
+test("a backup link works once, briefly, and only while its maker is an admin", async () => {
+  const site = BASE.replace("/api", "");
+  const link = async () => site + (await ok(ann.key, "POST", "/admin/backup-link")).path;
+  const url = await link();
+  const responses = await Promise.all([fetch(url), fetch(url)]);
+  assert.deepEqual(responses.map((r) => r.status).sort(), [200, 404]);
+  const file = responses.find((r) => r.status === 200);
+  assert.match(file.headers.get("Content-Disposition"), /^attachment; filename="groupmarks-backup-[\d-]+\.json"$/);
+  assert.equal(file.headers.get("Access-Control-Allow-Origin"), null); // Other sites can't read it.
+  assert.deepEqual((await file.json()).tables.users.length, execute("SELECT id FROM users").length);
+
+  const expired = await link();
+  execute("UPDATE backup_links SET expires_at = 1");
+  assert.equal((await fetch(expired)).status, 404);
+  const demoted = await link();
+  execute(`UPDATE users SET is_admin = 0 WHERE id = ${ann.id}`);
+  assert.equal((await fetch(demoted)).status, 404);
+  execute(`UPDATE users SET is_admin = 1 WHERE id = ${ann.id}`);
+  assert.equal((await fetch(`${site}/backup`)).status, 404);
 });
 
 test("deleting an account removes that person's things everywhere, and nobody else's", async () => {

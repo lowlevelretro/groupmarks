@@ -3,6 +3,7 @@ import { BACKUP_TABLES, backupFile } from "./backup.js";
 const DAY = 24 * 60 * 60 * 1000;
 const INVITE_LIFETIME = 7 * DAY;
 const PAGE_SIZE = 50;
+const BACKUP_LINK_LIFETIME = 60 * 1000;
 const ACTIVE_STEP = 60 * 60 * 1000; // Record activity at most hourly, to save writes.
 const MAX_BODY = 32 * 1024;
 const KEY = /^gm_[A-Za-z0-9_-]{43}$/;
@@ -25,6 +26,9 @@ class HttpError extends Error {
 
 const json = (data, status = 200) =>
   Response.json(data, { status, headers: { ...CORS, "Cache-Control": "no-store" } });
+
+const randomCode = () =>
+  [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
 async function sha256(text) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
@@ -312,6 +316,39 @@ async function backup({ db }) {
   return backupFile(results.map((r) => r.results));
 }
 
+// Safari can't save a file from an extension's popup, so the panel opens a link to it instead.
+async function createBackupLink({ db, user }) {
+  const token = randomCode();
+  const now = Date.now();
+  await db.batch([
+    db.prepare("DELETE FROM backup_links WHERE expires_at < ?").bind(now),
+    db
+      .prepare("INSERT INTO backup_links VALUES (?, ?, ?)")
+      .bind(await sha256(token), user.id, now + BACKUP_LINK_LIFETIME),
+  ]);
+  return { path: `/backup?token=${token}` };
+}
+
+async function downloadBackup(request, env) {
+  const token = new URL(request.url).searchParams.get("token") ?? "";
+  const link = await env.DB.prepare("DELETE FROM backup_links WHERE token_hash = ? RETURNING user_id, expires_at")
+    .bind(await sha256(token))
+    .first();
+  const admin =
+    link?.expires_at > Date.now() &&
+    (await env.DB.prepare("SELECT 1 FROM users WHERE id = ? AND is_admin = 1").bind(link.user_id).first());
+  if (!admin) throw new HttpError(404, "This download link has expired. Use Download backup again for a new one.");
+  const day = new Date().toISOString().slice(0, 10);
+  return new Response(JSON.stringify(await backup({ db: env.DB })), {
+    headers: {
+      "Content-Type": "application/json",
+      "Content-Disposition": `attachment; filename="groupmarks-backup-${day}.json"`,
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}
+
 // Everything the panel needs to draw its menus, with unread counts per list.
 async function overview({ db, user }) {
   const [groups, lists] = await db.batch([
@@ -422,8 +459,7 @@ async function removeMember(ctx, id, userId) {
 
 async function createInvite(ctx, id) {
   await getOwnedGroup(ctx, id);
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  const code = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const code = randomCode();
   const now = Date.now();
   const expiresAt = now + INVITE_LIFETIME;
   await ctx.db.batch([
@@ -720,6 +756,7 @@ const routes = [
   ["POST", /^\/api\/admin\/claim$/, claimAdmin],
   ["GET", /^\/api\/admin\/server$/, adminOnly(serverSummary)],
   ["GET", /^\/api\/admin\/backup$/, adminOnly(backup)],
+  ["POST", /^\/api\/admin\/backup-link$/, adminOnly(createBackupLink)],
   ["DELETE", /^\/api\/admin\/people\/(\d+)$/, adminOnly(adminDeletePerson)],
   ["POST", /^\/api\/admin\/people\/(\d+)\/admin$/, adminOnly(addAdmin)],
   ["DELETE", /^\/api\/admin\/people\/(\d+)\/admin$/, adminOnly(removeAdmin)],
@@ -795,6 +832,9 @@ export default {
       });
     }
     try {
+      if (request.method === "GET" && new URL(request.url).pathname === "/backup") {
+        return await downloadBackup(request, env);
+      }
       return json(await handle(request, env));
     } catch (error) {
       if (error instanceof HttpError) return json({ error: error.message, code: error.code }, error.status);
