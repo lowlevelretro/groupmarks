@@ -147,13 +147,15 @@ code { display: block; padding: 8px; background: var(--bg); border: 1px solid va
 .card a { color: var(--accent); }
 .popup body { width: 380px; min-height: 560px; }
 
+.section { margin: 4px 0 -6px; color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; }
 .server { display: grid; gap: 4px; }
 .server + .server { border-top: 1px solid var(--line); padding-top: 12px; }
-.server .row { min-height: 28px; }
-.account summary { color: var(--accent); font-size: 12px; cursor: pointer; }
-.account .stack { justify-items: start; padding-top: 8px; }
-.account form { justify-self: stretch; }
-.account .stack > div:has(form) { justify-self: stretch; }
+
+/* Things that open in place sit side by side when closed, and take the full width when open. */
+.options { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.options > div:has(form, code), .options > details[open] { flex-basis: 100%; }
+#app details > summary { color: var(--accent); font-size: 12px; cursor: pointer; }
+#app details > .stack { padding-top: 8px; }
 .wrap { flex-wrap: wrap; }
 .wrap > div:has(form) { flex-basis: 100%; }
 .problem { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--alert); }

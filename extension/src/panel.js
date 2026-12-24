@@ -818,19 +818,19 @@ details.addEventListener("click", (e) => {
 
 // ---- Groups and settings ----
 
-function joinForm() {
+function joinForm(cancel) {
   const invite = inviteField();
   const newKey = generateKey();
   const name = myName();
   return form(
     () => join(invite.value, name, newKey),
     h("h2", {}, "Join a group"),
-    h("div", { className: "row" }, invite, submit("Join")),
+    h("div", { className: "row" }, invite, submit("Join"), cancel),
     name && h("p", { className: "muted" }, `An invite can be from any server. On a new one you'll join as ${name}.`),
   );
 }
 
-function createGroupForm() {
+function createGroupForm(cancel) {
   const available = servers.filter((s) => s.overview);
   if (!available.length) return null;
   const name = field("Group name", { maxLength: 60 });
@@ -844,7 +844,7 @@ function createGroupForm() {
     },
     h("h2", {}, "Start a group"),
     where,
-    h("div", { className: "row" }, name, submit("Create")),
+    h("div", { className: "row" }, name, submit("Create"), cancel),
   );
 }
 
@@ -936,19 +936,17 @@ const moveServerBox = ({ server, key }) =>
     );
   });
 
-const openAccounts = new Set(); // Servers whose account section is open, kept across refreshes.
+const openSections = new Set(); // Which folded sections are open, kept across refreshes.
+
+const foldout = (id, label, ...content) =>
+  h("details", {
+    open: openSections.has(id),
+    ontoggle: (e) => openSections[e.target.open ? "add" : "delete"](id),
+  }, h("summary", {}, label), h("div", { className: "stack" }, ...content));
 
 function accountSection(account, me) {
   const { server } = account;
-  return h("details", {
-    className: "account",
-    open: servers.length === 1 || openAccounts.has(server),
-    ontoggle: (e) => {
-      if (servers.length > 1) openAccounts[e.target.open ? "add" : "delete"](server);
-    },
-  },
-    h("summary", {}, "Your account here"),
-    h("div", { className: "stack" },
+  return foldout(`account ${server}`, "Your account here",
       me && renameBox("Change my name", me.name, (name) => api(server, "PATCH", "/account", { name }), 40),
       h("p", { className: "muted" },
         "Your recovery key signs you in on another browser. Keep it somewhere safe and never share it: ",
@@ -964,24 +962,47 @@ function accountSection(account, me) {
         "Key replaced. Copy the new recovery key above, save it, and paste it into your other browsers."),
       moveServerBox(account),
       h("div", {}, signOutBtn(server)),
-      me && deleteAccountBox(server)));
+      me && deleteAccountBox(server));
+}
+
+function memberList(group, members) {
+  const { server } = group;
+  return foldout(`members ${server} ${group.id}`, count(members.length, "member"),
+    members.map((m) =>
+      h("div", { className: "row spread" },
+        h("span", {}, m.name,
+          h("span", { className: "muted" },
+            [m.isOwner && " owner", m.id === group.me.id && " you"].filter(Boolean).join(","))),
+        group.isOwner && !m.isOwner &&
+          confirmBtn("Remove", `Remove ${m.name}?`, async () => {
+            await api(server, "DELETE", `/groups/${group.id}/members/${m.id}`);
+            await refresh();
+          }))));
 }
 
 // × leaves a group. For a group you own it means deleting it, so that needs its name typed.
-function groupRow(group) {
+function groupCard(group, members) {
   const { server } = group;
-  const below = h("div", {});
+  const role = `${group.isOwner ? "Owner" : "Member"}, on ${hostOf(server)}`;
+  if (servers.find((s) => s.server === server).error) {
+    return h("section", { className: "card stack group" },
+      h("h2", {}, group.name),
+      h("p", { className: "muted" }, `${role}. Not available right now.`));
+  }
+
+  const confirmation = h("div", { hidden: true });
   const remove = group.isOwner
     ? btn("×", async () => {
-        const cancel = btn("Cancel", async () => below.replaceChildren());
-        below.replaceChildren(
+        const cancel = btn("Cancel", async () => (confirmation.hidden = true));
+        confirmation.replaceChildren(
           typeToDelete(group.name, "You own this group, so this deletes it for everyone, with all its lists and links.",
             async () => {
               await api(server, "DELETE", `/groups/${group.id}`);
               await refresh();
             }, cancel),
         );
-        below.querySelector("input").focus();
+        confirmation.hidden = false;
+        confirmation.querySelector("input").focus();
       }, "pill dismiss")
     : confirmBtn("×", "Leave this group?", async () => {
         await api(server, "DELETE", `/groups/${group.id}/members/${group.me.id}`);
@@ -989,11 +1010,16 @@ function groupRow(group) {
       }, "pill dismiss");
   remove.title = group.isOwner ? "Delete this group" : "Leave this group";
   remove.setAttribute("aria-label", `${remove.title}: ${group.name}`);
-  return h("div", {},
-    h("div", { className: "row spread" },
-      h("span", {}, group.name, h("span", { className: "muted" }, group.isOwner ? " owner" : " member")),
-      remove),
-    below);
+
+  return h("section", { className: "card stack group" },
+    h("div", { className: "row spread" }, h("h2", {}, group.name), remove),
+    h("p", { className: "muted" }, role),
+    confirmation,
+    members && memberList(group, members),
+    group.isOwner &&
+      h("div", { className: "options" },
+        inviteBox(group),
+        renameBox("Rename group", group.name, (name) => api(server, "PATCH", `/groups/${group.id}`, { name }))));
 }
 
 function serverSection({ server, overview, error }, account) {
@@ -1004,19 +1030,23 @@ function serverSection({ server, overview, error }, account) {
     me && h("p", { className: "muted" }, `You are ${me.name}${me.isAdmin ? ", admin" : ""}`),
     error && h("p", { className: "problem" }, h("span", {}, error.message, others && !error.status && " Your other groups still work."),
       error.code === "key_changed" && btn("Reconnect", () => show("reconnect", server))),
-    !error && allGroups().filter((g) => g.server === server).map(groupRow),
-    me && !error && !overview.groups.length && h("p", { className: "muted" }, "You're not in a group here yet."),
-    !error && me?.isAdmin && h("div", {}, btn("Manage server", () => show("manage", server), "link")),
-    // Servers from before there were admins don't say either way.
-    !error && me?.isAdmin === false && adminCodeBox(server),
-    accountSection(account, error ? undefined : me));
+    h("div", { className: "options" },
+      !error && me?.isAdmin && h("div", {}, btn("Manage server", () => show("manage", server), "link")),
+      // Servers from before there were admins don't say either way.
+      !error && me?.isAdmin === false && adminCodeBox(server),
+      accountSection(account, error ? undefined : me)));
 }
 
 async function settingsView() {
   const accounts = await getAccounts();
-  const group = currentGroup();
-  const isUp = group && !servers.find((s) => s.server === group.server).error;
-  const members = isUp ? await api(group.server, "GET", `/groups/${group.id}/members`) : [];
+  const groups = allGroups();
+  const members = await Promise.all(
+    groups.map((g) => {
+      if (servers.find((s) => s.server === g.server).error) return undefined;
+      // One group's members failing to load shouldn't take the whole page down.
+      return api(g.server, "GET", `/groups/${g.id}/members`).catch(() => undefined);
+    }),
+  );
 
   return [
     h("div", { className: "row spread" },
@@ -1026,27 +1056,16 @@ async function settingsView() {
         keyReplacedOn = undefined;
         await refresh();
       })),
+    h("p", { className: "section" }, "Groups"),
+    ...groups.map((g, i) => groupCard(g, members[i])),
+    !groups.length && h("p", { className: "muted" }, "You're not in a group yet."),
+    h("div", { className: "options" },
+      expandBox("Join a group", joinForm, ""),
+      servers.some((s) => s.overview && !s.error) && expandBox("Start a group", createGroupForm, "")),
+    h("p", { className: "section" }, "Servers"),
     h("section", { className: "card stack" },
-      h("h2", {}, "Servers and Groups"),
       accounts.map((a) => serverSection(servers.find((s) => s.server === a.server) ?? { server: a.server }, a)),
       h("div", {}, btn("Add a server", () => show("welcome")))),
-    isUp &&
-      h("section", { className: "card stack" },
-        h("h2", {}, group.name),
-        members.map((m) =>
-          h("div", { className: "row spread" },
-            h("span", {}, m.name,
-              h("span", { className: "muted" },
-                [m.isOwner && " owner", m.id === group.me.id && " you"].filter(Boolean).join(","))),
-            group.isOwner && !m.isOwner &&
-              confirmBtn("Remove", `Remove ${m.name}?`, async () => {
-                await api(group.server, "DELETE", `/groups/${group.id}/members/${m.id}`);
-                await refresh();
-              }))),
-        group.isOwner && inviteBox(group),
-        group.isOwner &&
-          renameBox("Rename group", group.name, (name) => api(group.server, "PATCH", `/groups/${group.id}`, { name }))),
-    h("section", { className: "card stack" }, joinForm(), createGroupForm()),
   ];
 }
 
