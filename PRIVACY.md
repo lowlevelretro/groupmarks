@@ -1,6 +1,6 @@
 # GroupMarks privacy policy
 
-GroupMarks sends your data only to the GroupMarks server you choose. The developer doesn't receive it unless you choose a server the developer runs.
+GroupMarks sends your data only to the GroupMarks servers you choose. If you use more than one, each has its own key and receives only what you do in its groups. Joining a group on a new server also gives it the name you use on your others. The developer doesn't receive it unless you choose a server the developer runs.
 
 **What is sent**
 
@@ -25,7 +25,7 @@ GroupMarks' use of information received from Chrome's extension APIs follows the
 
 **Where it's kept**
 
-Your key and server address are stored in your browser. Everything else is stored on the server until it is deleted.
+Your keys and server addresses are stored in your browser. Everything else is stored on the server it belongs to until it is deleted.
 
 **Deleting it**
 

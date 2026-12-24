@@ -1,35 +1,68 @@
 export const ext = globalThis.browser ?? globalThis.chrome;
 
-// The account is one key on one server: { server: "https://...", key: "gm_..." }.
-export const getAccount = () => ext.storage.local.get(["server", "key"]);
-export async function setAccount({ server, key }) {
-  await ext.storage.local.set({ server, key });
-  await ext.storage.local.remove("nextKey");
+// ---- Accounts ----
+// One per server, each with its own key: [{ server: "https://...", key: "gm_..." }].
+
+const isAccount = (a) => typeof a?.server === "string" && typeof a?.key === "string";
+
+export async function getAccounts() {
+  const saved = await ext.storage.local.get(["accounts", "server", "key", "nextKey", "groupId", "listId"]);
+  if (Array.isArray(saved.accounts) && saved.accounts.every(isAccount)) return saved.accounts;
+  if (!isAccount(saved)) return [];
+  // Version 0.1.3 and earlier had one account, saved as separate values. They are copied, not
+  // moved, so an update that is interrupted can't sign anyone out: the next start copies again.
+  const { server, key, nextKey, groupId, listId } = saved;
+  const accounts = [nextKey ? { server, key, nextKey } : { server, key }];
+  await ext.storage.local.set({ accounts, selected: { server, groupId, listId } });
+  return accounts;
+}
+
+// Also keeps the old single-account values up to date, as a second copy of the first account.
+async function saveAccounts(accounts) {
+  await ext.storage.local.remove(["nextKey", ...(accounts.length ? [] : ["server", "key"])]);
+  await ext.storage.local.set({ accounts, ...(accounts[0] && { server: accounts[0].server, key: accounts[0].key }) });
+}
+
+export async function addAccount({ server, key }) {
+  const accounts = await getAccounts();
+  const at = accounts.findIndex((a) => a.server === server);
+  accounts.splice(at < 0 ? accounts.length : at, 1, { server, key });
+  await saveAccounts(accounts);
+}
+
+export async function updateAccount(server, changes) {
+  await saveAccounts((await getAccounts()).map((a) => (a.server === server ? { ...a, ...changes } : a)));
+}
+
+export async function removeAccount(server) {
+  await saveAccounts((await getAccounts()).filter((a) => a.server !== server));
 }
 
 // The new key is stored before it is sent. If the reply gets lost, resumeKeyChange finds out
 // whether the server accepted it, so a dropped connection can't lock anyone out.
-export async function replaceKey() {
-  const { server } = await getAccount();
+export async function replaceKey(server) {
   const nextKey = generateKey();
-  await ext.storage.local.set({ nextKey });
-  await api("POST", "/key", { key: nextKey });
-  await setAccount({ server, key: nextKey });
+  await updateAccount(server, { nextKey });
+  await api(server, "POST", "/key", { key: nextKey });
+  await addAccount({ server, key: nextKey });
 }
 
-export async function resumeKeyChange() {
-  const { server, nextKey } = await ext.storage.local.get(["server", "nextKey"]);
+export async function resumeKeyChange(server) {
+  const { nextKey } = (await getAccounts()).find((a) => a.server === server) ?? {};
   if (!nextKey) return false;
-  const account = { server, key: nextKey };
   try {
-    await api("GET", "/overview", undefined, account);
+    await request({ server, key: nextKey }, "GET", "/overview");
   } catch (error) {
     if (error.status === 401) return false;
     throw error;
   }
-  await setAccount(account);
+  await addAccount({ server, key: nextKey });
   return true;
 }
+
+// ---- Addresses and links ----
+
+export const hostOf = (server) => new URL(server).host;
 
 // Turns what someone typed into an origin. Plain http is only allowed for this computer,
 // because the key would otherwise cross the network unencrypted.
@@ -75,35 +108,42 @@ export function generateKey() {
   return "gm_" + b64.replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
-export async function api(method, path, body, account) {
-  const { server, key } = account ?? (await getAccount());
+// ---- Requests ----
+
+export async function api(server, method, path, body) {
+  const account = (await getAccounts()).find((a) => a.server === server);
+  if (!account) throw new Error(`You're signed out of ${hostOf(server)}.`);
+  return request(account, method, path, body);
+}
+
+export async function request({ server, key }, method, path, body) {
   let res;
   try {
     res = await fetch(`${server}/api${path}`, {
       method,
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
       body: body && JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
     });
   } catch {
-    throw new Error(`Can't reach the GroupMarks server at ${server}.`);
+    throw Object.assign(new Error(`Can't reach ${hostOf(server)} right now.`), { server });
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw Object.assign(new Error(data.error ?? `Server error (${res.status}).`), {
-      status: res.status,
-      code: data.code,
-    });
+    // The server's answer to a request it has never heard of, so it must be an older version.
+    const outdated = res.status === 404 && data.error === "Not found.";
+    const message = outdated
+      ? `${hostOf(server)} needs to be updated before it can do that.`
+      : (data.error ?? `Server error (${res.status}).`);
+    throw Object.assign(new Error(message), { status: res.status, code: data.code, server });
   }
   return data;
 }
 
-export function setAlertBadge() {
+// "!" means a key was replaced and this browser needs the new one.
+export function setBadge(overviews, needsKey = false) {
+  const lists = overviews.flatMap((o) => o.groups).flatMap((g) => g.lists);
+  const unread = lists.reduce((sum, l) => sum + l.unread, 0);
   ext.action.setBadgeBackgroundColor?.({ color: "#b4472e" });
-  return ext.action.setBadgeText({ text: "!" });
-}
-
-export function setBadge(overview) {
-  const unread = overview.groups.flatMap((g) => g.lists).reduce((sum, l) => sum + l.unread, 0);
-  ext.action.setBadgeBackgroundColor?.({ color: "#b4472e" });
-  return ext.action.setBadgeText({ text: unread ? (unread > 99 ? "99+" : String(unread)) : "" });
+  return ext.action.setBadgeText({ text: needsKey ? "!" : unread > 99 ? "99+" : unread ? String(unread) : "" });
 }

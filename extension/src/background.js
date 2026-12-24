@@ -1,16 +1,14 @@
-import { api, ext, getAccount, setAlertBadge, setBadge } from "./api.js";
+import { api, ext, getAccounts, setBadge } from "./api.js";
 
 const ALARM = "check-unread";
 
 async function checkUnread() {
-  const { server, key } = await getAccount();
-  if (!server || !key) return;
-  try {
-    await setBadge(await api("GET", "/overview"));
-  } catch (error) {
-    if (error.code === "key_changed") await setAlertBadge();
-    // Offline or server down: keep the last badge and try again at the next alarm.
-  }
+  const accounts = await getAccounts();
+  const results = await Promise.allSettled(accounts.map(({ server }) => api(server, "GET", "/overview")));
+  const overviews = results.filter((r) => r.status === "fulfilled").map((r) => r.value);
+  const needsKey = results.some((r) => r.reason?.code === "key_changed");
+  // If no server could be reached, keep the last badge and try again at the next alarm.
+  if (overviews.length || needsKey) await setBadge(overviews, needsKey);
 }
 
 if (ext.sidePanel) {
@@ -23,7 +21,7 @@ if (ext.sidePanel) {
 // popup, and any request it had started, as soon as the new tab appears.
 ext.runtime.onMessage.addListener((message, _sender, respond) => {
   if (!Number.isInteger(message?.opened)) return;
-  api("POST", `/bookmarks/${message.opened}/open`).then(
+  api(message.server, "POST", `/bookmarks/${message.opened}/open`).then(
     () => respond(true),
     () => respond(false),
   );

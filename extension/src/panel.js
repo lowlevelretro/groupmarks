@@ -1,20 +1,23 @@
 import {
+  addAccount,
   api,
   checkServer,
   ext,
   generateKey,
-  getAccount,
+  getAccounts,
+  hostOf,
   INVITE,
   inviteLink,
   KEY,
   parseLink,
   parseServer,
   recoveryKey,
+  removeAccount,
   replaceKey,
+  request,
   resumeKeyChange,
-  setAccount,
-  setAlertBadge,
   setBadge,
+  updateAccount,
 } from "./api.js";
 import { DOWNLOAD_PAGE, findUpdate } from "./update.js";
 
@@ -24,12 +27,15 @@ const details = document.getElementById("details");
 const detailsNotice = h("p", { className: "notice", role: "alert", hidden: true });
 const REFRESH_MS = 60_000;
 
-let overview;
-let groupId;
-let listId;
+const SLOW_MS = 2500;
+
+let servers = []; // One per account: { server, overview, error }. The overview lists its groups.
+let selected = {}; // The open list: { server, groupId, listId }. Ids are only unique per server.
 let showArchived = false;
 let oldestLoaded; // Id of the last link loaded by scrolling, so a refresh can load as far again.
-let screen = "main"; // "welcome", "server", "reconnect", "main", "settings" or "manage"
+let screen = "main"; // "welcome", "reconnect", "main", "settings" or "manage"
+let screenServer; // Which server the "reconnect" and "manage" screens are about.
+let keyReplacedOn; // Set just after replacing a key, to show what to do next.
 
 // ---- Helpers ----
 
@@ -47,7 +53,10 @@ function h(tag, props, ...children) {
 
 function showError(error) {
   if (error.code === "key_changed" && screen !== "reconnect") {
-    reconnect().catch(showError);
+    // Loading everything again sorts it out, or explains what to do.
+    details.close();
+    screen = "main";
+    refresh().catch(showError);
     return;
   }
   // The open details cover the page, so the message has to appear inside them.
@@ -73,38 +82,65 @@ const btn = (label, action, className = "") =>
   h("button", { type: "button", className, onclick: (e) => run(e.currentTarget, action) }, label);
 
 // The first click asks, the second acts.
-function confirmBtn(label, question, action) {
+function confirmBtn(label, question, action, className = "link danger") {
   const button = btn(label, async () => {
     if (button.textContent !== question) {
+      const name = button.getAttribute("aria-label");
       button.textContent = question;
-      setTimeout(() => (button.textContent = label), 4000);
+      button.className = "link danger";
+      button.removeAttribute("aria-label");
+      setTimeout(() => {
+        button.textContent = label;
+        button.className = className;
+        if (name) button.setAttribute("aria-label", name);
+      }, 4000);
       return;
     }
     await action();
-  }, "link danger");
+  }, className);
   return button;
 }
 
-// A link that turns into a name field, for renaming something in place.
-function renameBox(label, current, rename, maxLength = 60) {
+// A link that opens something in its place. The content gets a button for closing it again.
+function expandBox(label, content, className = "link") {
   const box = h("div", {});
   const open = btn(label, async () => {
-    const name = field("New name", { maxLength, value: current });
-    box.replaceChildren(
-      form(
-        async () => {
-          await rename(name.value);
-          await refresh();
-        },
-        h("div", { className: "row" }, name, submit("Save"),
-          btn("Cancel", async () => box.replaceChildren(open))),
-      ),
-    );
-    name.select();
-  }, "link");
+    box.replaceChildren(await content(btn("Cancel", async () => box.replaceChildren(open))));
+    box.querySelector("input")?.select();
+  }, className);
   box.append(open);
   return box;
 }
+
+const renameBox = (label, current, rename, maxLength = 60) =>
+  expandBox(label, (cancel) => {
+    const name = field("New name", { maxLength, value: current });
+    return form(
+      async () => {
+        await rename(name.value);
+        await refresh();
+      },
+      h("div", { className: "row" }, name, submit("Save"), cancel),
+    );
+  });
+
+// For anything that deletes other people's things too: the name has to be typed first.
+function typeToDelete(name, warning, action, cancel) {
+  const plain = (text) => text.trim().replace(/\s+/g, " ").toLowerCase();
+  const typed = field("Type the name to confirm", { autocomplete: "off", placeholder: name });
+  return form(
+    async () => {
+      if (plain(typed.value) !== plain(name)) throw new Error(`Type "${name}" exactly to delete it.`);
+      await action();
+    },
+    h("p", {}, warning, " This can't be undone. To confirm, type ", h("strong", {}, name), "."),
+    typed,
+    h("div", { className: "row" }, h("button", { type: "submit", className: "danger" }, "Delete"), cancel),
+  );
+}
+
+const deleteBox = (label, name, warning, action) =>
+  expandBox(label, (cancel) => typeToDelete(name, warning, action, cancel), "link danger");
 
 function form(action, ...children) {
   return h(
@@ -155,90 +191,176 @@ function siteOf(url) {
   }
 }
 
-const currentGroup = () => overview.groups.find((g) => g.id === groupId);
+const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 // ---- Loading ----
 
-async function loadOverview() {
-  overview = await api("GET", "/overview");
-  for (const { lists } of overview.groups) {
-    lists.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+// Every group on every server, each knowing its server and who you are there.
+const allGroups = () =>
+  servers.flatMap(({ server, overview }) =>
+    (overview?.groups ?? []).map((g) => ({ ...g, server, me: overview.user })),
+  );
+
+// The selection is left alone when its server is down, so it comes back when the server does.
+function currentGroup() {
+  const groups = allGroups();
+  return (
+    groups.find((g) => g.server === selected.server && g.id === selected.groupId) ??
+    groups.find((g) => g.server === selected.server) ??
+    groups[0]
+  );
+}
+
+async function loadServer(entry) {
+  const load = () => api(entry.server, "GET", "/overview");
+  try {
+    entry.overview = await load().catch(async (error) => {
+      if (error.code === "key_changed" && (await resumeKeyChange(entry.server))) return load();
+      throw error;
+    });
+    entry.error = undefined;
+    for (const { lists } of entry.overview.groups) {
+      lists.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+    }
+  } catch (error) {
+    entry.error = error;
+    if (error.status === 401) entry.overview = undefined;
   }
-  const saved = await ext.storage.local.get(["groupId", "listId"]);
-  groupId ??= saved.groupId;
-  listId ??= saved.listId;
-  const group = currentGroup() ?? overview.groups[0];
-  groupId = group?.id;
-  listId = (group?.lists.find((l) => l.id === listId) ?? group?.lists[0])?.id;
-  setBadge(overview);
+}
+
+const updateBadge = () =>
+  setBadge(
+    servers.flatMap((s) => s.overview ?? []),
+    servers.some((s) => s.error?.code === "key_changed"),
+  );
+
+async function loadServers() {
+  const accounts = await getAccounts();
+  if (!selected.server) selected = (await ext.storage.local.get("selected")).selected ?? {};
+  // What was known before stays usable if a server can't be reached this time.
+  const entries = accounts.map(({ server }) => ({ ...servers.find((s) => s.server === server), server }));
+  servers = entries;
+  const loads = entries.map(loadServer);
+  const all = Promise.all(loads).then(() => "all");
+  const open = loads[entries.findIndex((s) => s.server === selected.server)];
+  const slow = new Promise((resolve) => setTimeout(resolve, SLOW_MS));
+  // Don't let one slow server hold up the others: show what's there, and add the rest later.
+  if ((await Promise.race([all, Promise.all([open, slow])])) !== "all") {
+    all.then(() => {
+      if (servers !== entries) return;
+      updateBadge();
+      if (!isTyping()) render().catch(showError);
+    });
+  }
+  updateBadge();
 }
 
 async function refresh() {
-  await loadOverview();
+  await loadServers();
+  if (!servers.length) {
+    screen = "welcome";
+  } else if (servers.length === 1 && servers[0].error?.code === "key_changed") {
+    screen = "reconnect";
+    screenServer = servers[0].server;
+  }
   await render();
 }
 
-async function select(newGroupId, newListId) {
-  groupId = newGroupId;
+async function select(server, groupId, listId) {
+  selected = { server, groupId, listId };
   showArchived = false;
   oldestLoaded = undefined;
-  listId = newListId ?? overview.groups.find((g) => g.id === groupId)?.lists[0]?.id;
-  await ext.storage.local.set({ groupId, listId });
+  await ext.storage.local.set({ selected });
   await refresh();
+}
+
+async function openGroup(server, groupId) {
+  screen = "main";
+  await select(server, groupId);
 }
 
 let renderCount = 0;
 async function render() {
   const current = ++renderCount;
-  const views = { welcome: welcomeView, server: serverView, reconnect: reconnectView, main: mainView, settings: settingsView, manage: manageView };
+  const views = { welcome: welcomeView, reconnect: reconnectView, main: mainView, settings: settingsView, manage: manageView };
   const content = await views[screen]();
   // A slower, older render must not replace a newer one.
   if (current === renderCount) app.replaceChildren(...content.filter(Boolean));
 }
 
-async function show(name) {
+async function show(name, server) {
   screen = name;
+  screenServer = server;
+  keyReplacedOn = undefined;
   await render();
 }
 
-// ---- First run ----
+// ---- Joining and connecting ----
 
-const nameField = () => field("Your name", { maxLength: 40, autocomplete: "nickname" });
+const isConnected = async (server) => (await getAccounts()).some((a) => a.server === server);
+const myName = () => servers.find((s) => s.overview)?.overview.user.name ?? "";
+
+const nameField = () => field("Your name", { maxLength: 40, autocomplete: "nickname", value: myName() });
 const serverField = () =>
   field("Server address", { placeholder: "groupmarks.example.com", autocapitalize: "off", spellcheck: false });
+const inviteField = () => field("Invite", { autocomplete: "off", placeholder: "Paste an invite" });
 
+async function register(server, name, key) {
+  await checkServer(server);
+  await request({ server, key }, "POST", "/register", { name });
+  return { server, key };
+}
+
+// Works for an invite from any server. A new server gets its own new key.
+async function join(invite, name, newKey) {
+  const { server, secret: code } = parseLink(invite, INVITE, "invite");
+  if (await isConnected(server)) {
+    const group = await api(server, "POST", "/join", { code });
+    return openGroup(server, group.id);
+  }
+  if (!name) throw new Error('Choose "Add a server" to join a group on a new server.');
+  const account = await register(server, name, newKey);
+  const group = await request(account, "POST", "/join", { code });
+  await addAccount(account);
+  await openGroup(server, group.id);
+}
+
+async function signIn(account) {
+  const isFirst = !(await getAccounts()).length;
+  await addAccount(account);
+  if (isFirst || screen === "reconnect") return openGroup(account.server);
+  screen = "settings";
+  await refresh();
+}
+
+// The first screen, and also "Add a server".
 function welcomeView() {
   // One new key per visit to this screen, so trying again doesn't leave extra users behind.
   const newKey = generateKey();
-  const invite = field("Invite", { autocomplete: "off", placeholder: "Paste your invite" });
+  const invite = inviteField();
   const inviteName = nameField();
   const server = serverField();
   const serverName = nameField();
-
-  async function register(address, name) {
-    const account = { server: address, key: newKey };
-    await checkServer(address);
-    await api("POST", "/register", { name }, account);
-    return account;
-  }
+  const isFirst = !servers.length;
 
   return [
-    h("h1", {}, "GroupMarks"),
-    h("p", {}, "Bookmarks you share with a group. Your own bookmarks are never touched."),
+    h("div", { className: "row spread" },
+      h("h1", {}, isFirst ? "GroupMarks" : "Add a server"),
+      !isFirst && btn("Back", () => show("settings"))),
+    isFirst && h("p", {}, "Bookmarks you share with a group. Your own bookmarks are never touched."),
     form(
-      async () => {
-        const { server: address, secret } = parseLink(invite.value, INVITE, "invite");
-        const account = await register(address, inviteName.value);
-        const group = await api("POST", "/join", { code: secret }, account);
-        await signIn(account, group.id);
-      },
+      () => join(invite.value, inviteName.value, newKey),
       h("h2", {}, "I have an invite"),
       invite,
       inviteName,
       submit("Join"),
     ),
     form(
-      async () => signIn(await register(parseServer(server.value), serverName.value)),
+      async () => {
+        const address = parseServer(server.value);
+        if (await isConnected(address)) throw new Error(`You're already connected to ${hostOf(address)}.`);
+        await signIn(await register(address, serverName.value, newKey));
+      },
       h("h2", {}, "Connect to a server"),
       server,
       serverName,
@@ -252,11 +374,13 @@ function recoveryForm(heading) {
   const recovery = field("Recovery key", { autocomplete: "off", type: "password" });
   return form(
     async () => {
-      const { server, secret } = parseLink(recovery.value, KEY, "recovery key");
-      const account = { server, key: secret };
+      const { server, secret: key } = parseLink(recovery.value, KEY, "recovery key");
+      if (server !== screenServer && (await isConnected(server))) {
+        throw new Error(`You're already connected to ${hostOf(server)}. Sign out of it first to use another key.`);
+      }
       await checkServer(server);
-      await api("GET", "/overview", undefined, account);
-      await signIn(account);
+      await request({ server, key }, "GET", "/overview");
+      await signIn({ server, key });
     },
     h("h2", {}, heading),
     recovery,
@@ -264,56 +388,34 @@ function recoveryForm(heading) {
   );
 }
 
-// The key was replaced: either from another browser, or here just before the connection dropped.
-async function reconnect() {
-  if (await resumeKeyChange()) return refresh();
-  details.close();
-  notice.hidden = true;
-  setAlertBadge();
-  await show("reconnect");
-}
-
 const reconnectView = () => [
   h("h1", {}, "Key changed, use recovery key to reconnect"),
-  h("p", {}, "Your key was replaced from another browser. There, open Settings and choose Copy recovery key, then paste it here."),
+  h("p", {}, `Your key for ${hostOf(screenServer)} was replaced from another browser. There, open Settings, look under "Your account here" and choose Copy recovery key, then paste it here.`),
   recoveryForm("New recovery key"),
-  h("div", {}, signOutBtn()),
+  servers.length > 1 && h("div", {}, btn("Back", () => show("main"))),
+  h("div", {}, signOutBtn(screenServer)),
 ];
 
-async function signIn(account, newGroupId) {
-  await setAccount(account);
-  groupId = newGroupId;
-  listId = undefined;
-  screen = "main";
-  await refresh();
-}
-
-// Points the same key at another address, for when a server moves.
-function changeServerForm() {
-  const server = serverField();
-  return form(
-    async () => {
-      const { key } = await getAccount();
-      const account = { server: parseServer(server.value), key };
-      await checkServer(account.server);
-      await api("GET", "/overview", undefined, account);
-      await signIn(account);
-    },
-    h("div", { className: "row" }, server, submit("Connect")),
-  );
-}
-
-// For anyone signed in before the server became a setting.
-const serverView = () => [
-  h("h1", {}, "Which server do you use?"),
-  h("p", {}, "You're still signed in. Enter your GroupMarks server's address to carry on."),
-  changeServerForm(),
-];
+// Servers that couldn't be loaded, with what to do about each.
+const problems = () =>
+  servers
+    .filter((s) => s.error)
+    .map(({ server, error }) =>
+      h("div", { className: "problem" },
+        h("span", {}, error.status === 401 ? `${hostOf(server)}: ${error.message}` : error.message),
+        error.code === "key_changed" && btn("Reconnect", () => show("reconnect", server))));
 
 // ---- Bookmarks ----
 
 async function mainView() {
   const group = currentGroup();
+  const groups = allGroups();
+  const option = (g) => {
+    const isOpen = g.server === group.server && g.id === group.id;
+    const fresh = g.lists.reduce((sum, l) => sum + (l.newLinks ?? 0), 0);
+    return h("option", { value: groups.indexOf(g), selected: isOpen },
+      !isOpen && fresh ? `${g.name} (${fresh} new)` : g.name);
+  };
   const header = h(
     "div",
     { className: "row spread" },
@@ -322,22 +424,32 @@ async function mainView() {
           "select",
           {
             "aria-label": "Group",
-            onchange: (e) => run(null, () => select(Number(e.target.value))),
+            onchange: (e) => {
+              const { server, id } = groups[e.target.value];
+              run(null, () => select(server, id));
+            },
           },
-          overview.groups.map((g) => {
-            const fresh = g.lists.reduce((sum, l) => sum + (l.newLinks ?? 0), 0);
-            const label = g.id !== groupId && fresh ? `${g.name} (${fresh} new)` : g.name;
-            return h("option", { value: g.id, selected: g.id === groupId }, label);
-          }),
+          servers
+            .map(({ server }) => [server, groups.filter((g) => g.server === server)])
+            .filter(([, its]) => its.length)
+            .map(([server, its]) => h("optgroup", { label: hostOf(server) }, its.map(option))),
         )
       : h("h1", {}, "GroupMarks"),
     btn("Settings", () => show("settings")),
   );
   if (!group) {
-    return [header, h("p", {}, "You're not in a group yet."), joinForm(), createGroupForm()];
+    const isBroken = servers.some((s) => s.error);
+    return [
+      header,
+      ...problems(),
+      isBroken ? h("div", {}, btn("Try again", refresh)) : h("p", {}, "You're not in a group yet."),
+      joinForm(),
+      createGroupForm(),
+    ];
   }
 
-  const list = group.lists.find((l) => l.id === listId);
+  const { server } = group;
+  const list = group.lists.find((l) => l.id === selected.listId) ?? group.lists[0];
   let newCount = countTag(list?.newLinks);
   const listBar = h(
     "div",
@@ -347,8 +459,8 @@ async function mainView() {
         "button",
         {
           type: "button",
-          "aria-pressed": String(l.id === listId),
-          onclick: (e) => run(e.currentTarget, () => select(groupId, l.id)),
+          "aria-pressed": String(l === list),
+          onclick: (e) => run(e.currentTarget, () => select(server, group.id, l.id)),
         },
         l.name,
         l === list ? newCount : countTag(l.newLinks),
@@ -364,17 +476,18 @@ async function mainView() {
   const listName = field("New list name", { maxLength: 60 });
   const newList = form(
     async () => {
-      const list = await api("POST", `/groups/${groupId}/lists`, { name: listName.value });
-      await select(groupId, list.id);
+      const added = await api(server, "POST", `/groups/${group.id}/lists`, { name: listName.value });
+      await select(server, group.id, added.id);
     },
     h("div", { className: "row" }, listName, submit("Add")),
   );
   newList.hidden = true;
 
-  if (!list) return [header, listBar, newList, h("p", {}, "This group has no lists. Add one to start.")];
+  if (!list) return [header, ...problems(), listBar, newList, h("p", {}, "This group has no lists. Add one to start.")];
 
   const path = `/lists/${list.id}/bookmarks?${showArchived ? "archived=1&" : ""}`;
-  const page = await api("GET", path);
+  const page = await api(server, "GET", path);
+  const toItem = (b) => bookmarkItem({ ...b, server }, onOpened);
   rows.clear();
   const summary = h("span", {});
   // Called when a link is opened, so the counts drop without waiting for a refresh.
@@ -387,20 +500,21 @@ async function mainView() {
     summary.textContent = [
       page.total !== undefined && count(page.total, "link"),
       list.newLinks > 0 && `${list.newLinks} new`,
+      servers.length > 1 && `on ${hostOf(server)}`,
     ].filter(Boolean).join(", ");
     markAll.hidden = !list.newLinks;
   };
   const markAll = confirmBtn("Mark all as opened", "Mark every link as opened?", async () => {
-    await api("POST", `/lists/${list.id}/open-all`);
+    await api(server, "POST", `/lists/${list.id}/open-all`);
     await refresh();
   });
   markAll.classList.remove("danger");
   drawSummary();
-  const items = h("ul", { className: "bookmarks" }, page.bookmarks.map((b) => bookmarkItem(b, onOpened)));
+  const items = h("ul", { className: "bookmarks" }, page.bookmarks.map(toItem));
   if (list.unread && !showArchived) {
-    await api("POST", `/lists/${list.id}/seen`, { at: page.asOf });
+    await api(server, "POST", `/lists/${list.id}/seen`, { at: page.asOf });
     list.unread = 0; // The number stays visible until the next refresh.
-    setBadge(overview);
+    updateBadge();
   }
 
   // Loads the next page when the end of the list scrolls into view. It stays a real button, so
@@ -408,8 +522,8 @@ async function mainView() {
   let last = page.bookmarks.at(-1)?.id;
   let more = page.more;
   const loadNext = async () => {
-    const next = await api("GET", `${path}before=${last}`);
-    items.append(...next.bookmarks.map((b) => bookmarkItem(b, onOpened)));
+    const next = await api(server, "GET", `${path}before=${last}`);
+    items.append(...next.bookmarks.map(toItem));
     last = next.bookmarks.at(-1)?.id ?? last;
     more = next.more;
     older.hidden = !more;
@@ -428,11 +542,12 @@ async function mainView() {
 
   return [
     header,
+    ...problems(),
     listBar,
     newList,
     showArchived
       ? h("p", { className: "muted" }, "Links you archived. Only you stopped seeing them.")
-      : saveForm(list),
+      : saveForm(list, server),
     !showArchived && page.bookmarks.length > 0 &&
       h("div", { className: "row spread muted" }, summary, markAll),
     page.bookmarks.length ? items : h("p", { className: "muted" },
@@ -445,16 +560,12 @@ async function mainView() {
         await render();
       }, "link")),
     list.canRename && !showArchived &&
-      renameBox("Rename this list", list.name, (name) => api("PATCH", `/lists/${list.id}`, { name })),
+      renameBox("Rename this list", list.name, (name) => api(server, "PATCH", `/lists/${list.id}`, { name })),
     group.isOwner && !showArchived &&
-      h(
-        "div",
-        {},
-        confirmBtn("Delete this list", `Delete "${list.name}" for everyone?`, async () => {
-          await api("DELETE", `/lists/${list.id}`);
-          await select(groupId);
-        }),
-      ),
+      deleteBox("Delete this list", list.name, "This deletes the list and its links for everyone.", async () => {
+        await api(server, "DELETE", `/lists/${list.id}`);
+        await select(server, group.id);
+      }),
   ];
 }
 
@@ -469,7 +580,7 @@ const endWatcher = new IntersectionObserver(
 const countTag = (n) =>
   h("span", { className: "count", hidden: !n, title: `${n} not opened yet` }, String(n ?? ""));
 
-function saveForm(list) {
+function saveForm(list, server) {
   const box = h("div", {});
   const open = btn(
     `Save this page to ${list.name}`,
@@ -482,7 +593,7 @@ function saveForm(list) {
       box.replaceChildren(
         form(
           async () => {
-            await api("POST", `/lists/${list.id}/bookmarks`, {
+            await api(server, "POST", `/lists/${list.id}/bookmarks`, {
               url: url.value,
               title: title.value,
               note: note.value,
@@ -519,7 +630,7 @@ function likeButton(b, onChange) {
       "aria-label": `Thumbs up, ${b.likes.length}${names && `: ${names}`}`,
       onclick: (e) =>
         run(e.currentTarget, async () => {
-          onChange(await api(b.liked ? "DELETE" : "POST", `/bookmarks/${b.id}/like`));
+          onChange(await api(b.server, b.liked ? "DELETE" : "POST", `/bookmarks/${b.id}/like`));
         }),
     },
     "👍",
@@ -532,7 +643,7 @@ function likeButton(b, onChange) {
 function opens(b) {
   const opened = (e) => {
     if (!b.isNew || (e.type === "auxclick" && e.button !== 1)) return;
-    ext.runtime.sendMessage({ opened: b.id });
+    ext.runtime.sendMessage({ opened: b.id, server: b.server });
     patch(b, { isNew: false });
   };
   return { href: b.url, target: "_blank", rel: "noopener noreferrer", onclick: opened, onauxclick: opened };
@@ -569,13 +680,13 @@ function bookmarkItem(bookmark, onOpened) {
     const label = showArchived ? "Put back in the list" : "Archive, for you only";
     const [act, undo] = showArchived ? ["DELETE", "POST"] : ["POST", "DELETE"];
     const button = btn(showArchived ? "↩" : "×", async () => {
-      await api(act, `/bookmarks/${b.id}/archive`);
+      await api(b.server, act, `/bookmarks/${b.id}/archive`);
       rows.delete(b.id);
       li.classList.add("gone");
       li.replaceChildren(
         h("p", { className: "muted summary" }, `${showArchived ? "Put back" : "Archived"}: ${b.title}`),
         btn("Undo", async () => {
-          await api(undo, `/bookmarks/${b.id}/archive`);
+          await api(b.server, undo, `/bookmarks/${b.id}/archive`);
           await refresh();
         }, "link"),
       );
@@ -614,7 +725,7 @@ async function openDetails(bookmark) {
   }
 
   async function reload() {
-    const comments = await api("GET", `/bookmarks/${b.id}/comments`);
+    const comments = await api(b.server, "GET", `/bookmarks/${b.id}/comments`);
     thread.replaceChildren(...comments.map(commentItem));
     thread.hidden = !comments.length;
     heading.textContent = comments.length ? `Comments (${comments.length})` : "No comments yet";
@@ -632,7 +743,7 @@ async function openDetails(bookmark) {
           ...(c.canEdit ? [btn("Edit", async () => edit(), "link")] : []),
           ...(c.canDelete
             ? [confirmBtn("Delete", "Really delete?", async () => {
-                await api("DELETE", `/comments/${c.id}`);
+                await api(b.server, "DELETE", `/comments/${c.id}`);
                 await reload();
               })]
             : [])),
@@ -643,7 +754,7 @@ async function openDetails(bookmark) {
       item.replaceChildren(
         form(
           async () => {
-            await api("PATCH", `/comments/${c.id}`, { body: text.value });
+            await api(b.server, "PATCH", `/comments/${c.id}`, { body: text.value });
             await reload();
           },
           text,
@@ -674,7 +785,7 @@ async function openDetails(bookmark) {
     thread,
     form(
       async () => {
-        await api("POST", `/bookmarks/${b.id}/comments`, { body: text.value });
+        await api(b.server, "POST", `/bookmarks/${b.id}/comments`, { body: text.value });
         text.value = "";
         await reload();
       },
@@ -683,7 +794,7 @@ async function openDetails(bookmark) {
     ),
     ...(b.canDelete
       ? [h("div", {}, confirmBtn("Delete for everyone", "Really delete for the whole group?", async () => {
-          await api("DELETE", `/bookmarks/${b.id}`);
+          await api(b.server, "DELETE", `/bookmarks/${b.id}`);
           details.close();
           await refresh();
         }))]
@@ -708,34 +819,31 @@ details.addEventListener("click", (e) => {
 // ---- Groups and settings ----
 
 function joinForm() {
-  const invite = field("Invite", { autocomplete: "off", placeholder: "Paste your invite" });
+  const invite = inviteField();
+  const newKey = generateKey();
+  const name = myName();
   return form(
-    async () => {
-      const { server, secret } = parseLink(invite.value, INVITE, "invite");
-      const current = (await getAccount()).server;
-      if (server !== current) {
-        throw new Error(`That invite is for ${server}, but you're connected to ${current}.`);
-      }
-      const group = await api("POST", "/join", { code: secret });
-      screen = "main";
-      await loadOverview();
-      await select(group.id);
-    },
+    () => join(invite.value, name, newKey),
     h("h2", {}, "Join a group"),
     h("div", { className: "row" }, invite, submit("Join")),
+    name && h("p", { className: "muted" }, `An invite can be from any server. On a new one you'll join as ${name}.`),
   );
 }
 
 function createGroupForm() {
+  const available = servers.filter((s) => s.overview);
+  if (!available.length) return null;
   const name = field("Group name", { maxLength: 60 });
+  const where = h("select", { "aria-label": "Server for the new group", hidden: available.length < 2 },
+    available.map(({ server }) => h("option", { value: server }, hostOf(server))));
   return form(
     async () => {
-      const group = await api("POST", "/groups", { name: name.value });
-      screen = "main";
-      await loadOverview();
-      await select(group.id);
+      const server = where.value;
+      const group = await api(server, "POST", "/groups", { name: name.value });
+      await openGroup(server, group.id);
     },
     h("h2", {}, "Start a group"),
+    where,
     h("div", { className: "row" }, name, submit("Create")),
   );
 }
@@ -744,11 +852,11 @@ function inviteBox(group) {
   const box = h("div", { className: "stack" });
   box.append(
     btn("Invite someone", async () => {
-      const { code, expiresAt } = await api("POST", `/groups/${group.id}/invites`);
-      const link = inviteLink((await getAccount()).server, code);
+      const { code, expiresAt } = await api(group.server, "POST", `/groups/${group.id}/invites`);
+      const link = inviteLink(group.server, code);
       const until = new Date(expiresAt).toLocaleDateString(undefined, { dateStyle: "medium" });
       const message =
-        `${overview.user.name} invited you to share bookmarks in "${group.name}" on GroupMarks.\n\n` +
+        `${group.me.name} invited you to share bookmarks in "${group.name}" on GroupMarks.\n\n` +
         `1. Install the GroupMarks browser extension.\n` +
         `2. Open it, paste this invite and pick a name:\n\n${link}\n\n` +
         `The invite works once and expires on ${until}.`;
@@ -767,160 +875,216 @@ function inviteBox(group) {
   return box;
 }
 
-const signOutBtn = () =>
-  confirmBtn("Sign out of this browser", "Saved your key? Sign out", async () => {
-    await forgetAccount();
-  });
+const signOutBtn = (server) =>
+  confirmBtn("Sign out of this server", "Saved your key? Sign out", () => forgetAccount(server));
 
-async function forgetAccount() {
-  await ext.storage.local.remove(["server", "key", "nextKey", "groupId", "listId"]);
-  groupId = listId = undefined;
-  ext.action.setBadgeText({ text: "" });
-  await show("welcome");
+async function forgetAccount(server) {
+  await removeAccount(server);
+  if (selected.server === server) {
+    selected = {};
+    await ext.storage.local.remove(["selected", "groupId", "listId"]);
+  }
+  screen = "settings";
+  await refresh(); // Goes to the first screen if that was the last server.
 }
 
-const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
-
-function deleteAccountBox() {
-  const box = h("div", { className: "stack" });
-  const open = btn("Delete my account", async () => {
-    const mine = await api("GET", "/account");
+const deleteAccountBox = (server) =>
+  expandBox("Delete my account", async (cancel) => {
+    const mine = await api(server, "GET", "/account");
     const typed = field("Type DELETE to confirm", { autocomplete: "off", pattern: "\\s*[Dd][Ee][Ll][Ee][Tt][Ee]\\s*", title: "Type DELETE" });
-    box.replaceChildren(
-      form(
-        async () => {
-          await api("DELETE", "/account");
-          await forgetAccount();
-        },
-        h("h2", {}, "Delete your account?"),
-        h("p", {}, "This can't be undone. It deletes, for everyone:"),
-        h("ul", {},
-          mine.groups.length > 0 &&
-            h("li", {}, `Every group you own, with all its lists and links: ${mine.groups.join(", ")}`),
-          mine.lists.length > 0 &&
-            h("li", {}, "All lists you created in other groups: ",
-              mine.lists.map((l) => `${l.name} (${l.group})`).join(", ")),
-          h("li", {}, `${count(mine.bookmarks, "link")} and ${count(mine.comments, "comment")} you added`),
-          h("li", {}, "Your name, key, thumbs up and archive")),
-        (mine.groups.length > 0 || mine.lists.length > 0) &&
-          h("p", {}, "Links and comments other people added to those groups and lists are deleted too."),
-        typed,
-        h("div", { className: "row" },
-          h("button", { type: "submit", className: "danger" }, "Delete everything"),
-          btn("Cancel", async () => box.replaceChildren(h("div", {}, open)))),
-      ),
+    return form(
+      async () => {
+        await api(server, "DELETE", "/account");
+        await forgetAccount(server);
+      },
+      h("h2", {}, `Delete your account on ${hostOf(server)}?`),
+      h("p", {}, "This can't be undone. It deletes, for everyone:"),
+      h("ul", {},
+        mine.groups.length > 0 &&
+          h("li", {}, `Every group you own, with all its lists and links: ${mine.groups.join(", ")}`),
+        mine.lists.length > 0 &&
+          h("li", {}, "All lists you created in other groups: ",
+            mine.lists.map((l) => `${l.name} (${l.group})`).join(", ")),
+        h("li", {}, `${count(mine.bookmarks, "link")} and ${count(mine.comments, "comment")} you added`),
+        h("li", {}, "Your name, key, thumbs up and archive")),
+      (mine.groups.length > 0 || mine.lists.length > 0) &&
+        h("p", {}, "Links and comments other people added to those groups and lists are deleted too."),
+      typed,
+      h("div", { className: "row" }, h("button", { type: "submit", className: "danger" }, "Delete everything"), cancel),
     );
-    typed.focus();
   }, "link danger");
-  box.append(h("div", {}, open));
-  return box;
+
+// The same key at another address, for when a server moves.
+const moveServerBox = ({ server, key }) =>
+  expandBox("This server has moved", (cancel) => {
+    const address = serverField();
+    return form(
+      async () => {
+        const moved = parseServer(address.value);
+        if (await isConnected(moved)) throw new Error(`You're already connected to ${hostOf(moved)}.`);
+        await checkServer(moved);
+        await request({ server: moved, key }, "GET", "/overview");
+        await updateAccount(server, { server: moved });
+        if (selected.server === server) {
+          selected.server = moved;
+          await ext.storage.local.set({ selected });
+        }
+        await refresh();
+      },
+      h("p", { className: "muted" }, "Enter its new address. You keep the same key."),
+      h("div", { className: "row" }, address, submit("Connect"), cancel),
+    );
+  });
+
+const openAccounts = new Set(); // Servers whose account section is open, kept across refreshes.
+
+function accountSection(account, me) {
+  const { server } = account;
+  return h("details", {
+    className: "account",
+    open: servers.length === 1 || openAccounts.has(server),
+    ontoggle: (e) => {
+      if (servers.length > 1) openAccounts[e.target.open ? "add" : "delete"](server);
+    },
+  },
+    h("summary", {}, "Your account here"),
+    h("div", { className: "stack" },
+      me && renameBox("Change my name", me.name, (name) => api(server, "PATCH", "/account", { name }), 40),
+      h("p", { className: "muted" },
+        "Your recovery key signs you in on another browser. Keep it somewhere safe and never share it: ",
+        "anyone who has it can post as you. If it leaks, replace it. If you lose it, it can't be recovered."),
+      h("div", {}, copyBtn("Copy recovery key", recoveryKey(account))),
+      me && h("div", {},
+        confirmBtn("Replace my key", "Sign out my other browsers?", async () => {
+          await replaceKey(server);
+          keyReplacedOn = server;
+          await render();
+        })),
+      keyReplacedOn === server && h("p", { role: "status" },
+        "Key replaced. Copy the new recovery key above, save it, and paste it into your other browsers."),
+      moveServerBox(account),
+      h("div", {}, signOutBtn(server)),
+      me && deleteAccountBox(server)));
+}
+
+// × leaves a group. For a group you own it means deleting it, so that needs its name typed.
+function groupRow(group) {
+  const { server } = group;
+  const below = h("div", {});
+  const remove = group.isOwner
+    ? btn("×", async () => {
+        const cancel = btn("Cancel", async () => below.replaceChildren());
+        below.replaceChildren(
+          typeToDelete(group.name, "You own this group, so this deletes it for everyone, with all its lists and links.",
+            async () => {
+              await api(server, "DELETE", `/groups/${group.id}`);
+              await refresh();
+            }, cancel),
+        );
+        below.querySelector("input").focus();
+      }, "pill dismiss")
+    : confirmBtn("×", "Leave this group?", async () => {
+        await api(server, "DELETE", `/groups/${group.id}/members/${group.me.id}`);
+        await refresh();
+      }, "pill dismiss");
+  remove.title = group.isOwner ? "Delete this group" : "Leave this group";
+  remove.setAttribute("aria-label", `${remove.title}: ${group.name}`);
+  return h("div", {},
+    h("div", { className: "row spread" },
+      h("span", {}, group.name, h("span", { className: "muted" }, group.isOwner ? " owner" : " member")),
+      remove),
+    below);
+}
+
+function serverSection({ server, overview, error }, account) {
+  const me = overview?.user;
+  const others = servers.some((s) => s.server !== server && s.overview && !s.error);
+  return h("div", { className: "server" },
+    h("h3", {}, hostOf(server)),
+    me && h("p", { className: "muted" }, `You are ${me.name}${me.isAdmin ? ", admin" : ""}`),
+    error && h("p", { className: "problem" }, h("span", {}, error.message, others && !error.status && " Your other groups still work."),
+      error.code === "key_changed" && btn("Reconnect", () => show("reconnect", server))),
+    !error && allGroups().filter((g) => g.server === server).map(groupRow),
+    me && !error && !overview.groups.length && h("p", { className: "muted" }, "You're not in a group here yet."),
+    !error && me?.isAdmin && h("div", {}, btn("Manage server", () => show("manage", server), "link")),
+    // Servers from before there were admins don't say either way.
+    !error && me?.isAdmin === false && adminCodeBox(server),
+    accountSection(account, error ? undefined : me));
 }
 
 async function settingsView() {
+  const accounts = await getAccounts();
   const group = currentGroup();
-  const members = group ? await api("GET", `/groups/${group.id}/members`) : [];
-  const account = await getAccount();
-  const leave = async (userId) => {
-    await api("DELETE", `/groups/${group.id}/members/${userId}`);
-    await refresh();
-  };
+  const isUp = group && !servers.find((s) => s.server === group.server).error;
+  const members = isUp ? await api(group.server, "GET", `/groups/${group.id}/members`) : [];
 
   return [
     h("div", { className: "row spread" },
       h("h1", {}, "Settings"),
       btn("Done", async () => {
         screen = "main";
+        keyReplacedOn = undefined;
         await refresh();
       })),
-    group &&
+    h("section", { className: "card stack" },
+      h("h2", {}, "Servers and Groups"),
+      accounts.map((a) => serverSection(servers.find((s) => s.server === a.server) ?? { server: a.server }, a)),
+      h("div", {}, btn("Add a server", () => show("welcome")))),
+    isUp &&
       h("section", { className: "card stack" },
         h("h2", {}, group.name),
         members.map((m) =>
           h("div", { className: "row spread" },
             h("span", {}, m.name,
               h("span", { className: "muted" },
-                [m.isOwner && " owner", m.id === overview.user.id && " you"].filter(Boolean).join(","))),
+                [m.isOwner && " owner", m.id === group.me.id && " you"].filter(Boolean).join(","))),
             group.isOwner && !m.isOwner &&
-              confirmBtn("Remove", `Remove ${m.name}?`, () => leave(m.id)))),
+              confirmBtn("Remove", `Remove ${m.name}?`, async () => {
+                await api(group.server, "DELETE", `/groups/${group.id}/members/${m.id}`);
+                await refresh();
+              }))),
         group.isOwner && inviteBox(group),
         group.isOwner &&
-          renameBox("Rename group", group.name, (name) => api("PATCH", `/groups/${group.id}`, { name })),
-        h("div", {},
-          group.isOwner
-            ? confirmBtn("Delete group", `Delete "${group.name}" for everyone?`, async () => {
-                await api("DELETE", `/groups/${group.id}`);
-                await refresh();
-              })
-            : confirmBtn("Leave group", `Leave "${group.name}"?`, () => leave(overview.user.id)))),
+          renameBox("Rename group", group.name, (name) => api(group.server, "PATCH", `/groups/${group.id}`, { name }))),
     h("section", { className: "card stack" }, joinForm(), createGroupForm()),
-    h("section", { className: "card stack" },
-      h("h2", {}, "Server"),
-      h("p", {}, account.server),
-      h("p", { className: "muted" }, "If your server moves, enter its new address here. You keep the same key."),
-      changeServerForm(),
-      h("div", {},
-        overview.user.isAdmin ? btn("Manage server", () => show("manage")) : adminCodeBox())),
-    h("section", { className: "card stack" },
-      h("h2", {}, `You are ${overview.user.name}`),
-      renameBox("Change my name", overview.user.name, (name) => api("PATCH", "/account", { name }), 40),
-      h("p", { className: "muted" },
-        "Your recovery key signs you in on another browser. Keep it somewhere safe and never share it: ",
-        "anyone who has it can post as you. If it leaks, replace it. If you lose it, it can't be recovered."),
-      h("div", { className: "row" }, copyBtn("Copy recovery key", recoveryKey(account))),
-      h("div", {},
-        confirmBtn("Replace my key", "Sign out my other browsers?", async () => {
-          await replaceKey();
-          await render();
-          app.querySelector("#key-replaced").hidden = false;
-        })),
-      h("p", { id: "key-replaced", role: "status", hidden: true },
-        "Key replaced. Copy the new recovery key above, save it, and paste it into your other browsers."),
-      h("div", {}, signOutBtn()),
-      deleteAccountBox()),
   ];
 }
 
 // ---- Managing a server ----
 
-function adminCodeBox() {
-  const box = h("div", {});
-  const open = btn("I have an admin code", async () => {
+const adminCodeBox = (server) =>
+  expandBox("I have an admin code", (cancel) => {
     const code = field("Admin code", { autocomplete: "off" });
-    box.replaceChildren(
-      form(
-        async () => {
-          await api("POST", "/admin/claim", { code: code.value });
-          await loadOverview();
-          await show("manage");
-        },
-        h("div", { className: "row" }, code, submit("Use"),
-          btn("Cancel", async () => box.replaceChildren(open))),
-      ),
+    return form(
+      async () => {
+        await api(server, "POST", "/admin/claim", { code: code.value });
+        await loadServers();
+        await show("manage", server);
+      },
+      h("div", { className: "row" }, code, submit("Use"), cancel),
     );
-    code.focus();
-  }, "link");
-  box.append(open);
-  return box;
-}
+  });
 
-async function downloadBackup() {
-  const { path } = await api("POST", "/admin/backup-link");
-  await ext.tabs.create({ url: (await getAccount()).server + path });
+async function downloadBackup(server) {
+  const { path } = await api(server, "POST", "/admin/backup-link");
+  await ext.tabs.create({ url: server + path });
 }
 
 async function manageView() {
-  const { people, groups } = await api("GET", "/admin/server");
-  const { server } = await getAccount();
+  const server = screenServer;
+  const { people, groups } = await api(server, "GET", "/admin/server");
+  const me = servers.find((s) => s.server === server).overview.user;
   const act = (method, path) => async () => {
-    await api(method, path);
-    await loadOverview();
-    await show(overview.user.isAdmin ? "manage" : "settings");
+    await api(server, method, path);
+    await loadServers();
+    const isAdmin = servers.find((s) => s.server === server)?.overview?.user.isAdmin;
+    await show(isAdmin ? "manage" : "settings", server);
   };
   const person = (p) =>
     h("div", {},
       h("div", {}, p.name,
         h("span", { className: "muted" },
-          [p.isAdmin && " admin", p.id === overview.user.id && " you"].filter(Boolean).join(","))),
+          [p.isAdmin && " admin", p.id === me.id && " you"].filter(Boolean).join(","))),
       h("p", { className: "muted" },
         `Joined ${dateOf(p.joinedAt)}, ${p.lastActive ? `active ${when(p.lastActive)}` : "not active recently"}, `,
         `${count(p.links, "link")}, ${count(p.comments, "comment")}`),
@@ -929,28 +1093,32 @@ async function manageView() {
           ? confirmBtn("Remove as admin", `Stop ${p.name} managing this server?`, act("DELETE", `/admin/people/${p.id}/admin`))
           : [
               confirmBtn("Make admin", `Let ${p.name} manage this whole server?`, act("POST", `/admin/people/${p.id}/admin`)),
-              confirmBtn("Delete account", "Delete them, their groups, lists and links?", act("DELETE", `/admin/people/${p.id}`)),
+              deleteBox("Delete account", p.name,
+                "This deletes their account, the groups they own, and every list, link and comment they added.",
+                act("DELETE", `/admin/people/${p.id}`)),
             ]));
   const group = (g) =>
     h("div", {},
       h("div", {}, g.name),
       h("p", { className: "muted" }, `Owned by ${g.owner}, ${count(g.members, "member")}`),
       g.lists.map((l) =>
-        h("div", { className: "row spread" },
+        h("div", { className: "row spread wrap" },
           h("span", {}, l.name, h("span", { className: "muted" }, ` ${count(l.links, "link")}`)),
-          confirmBtn("Delete list", "Delete it for everyone?", act("DELETE", `/admin/lists/${l.id}`)))),
-      confirmBtn("Delete group", `Delete "${g.name}" for everyone?`, act("DELETE", `/admin/groups/${g.id}`)));
+          deleteBox("Delete list", l.name, "This deletes the list and its links for everyone.",
+            act("DELETE", `/admin/lists/${l.id}`)))),
+      deleteBox("Delete group", g.name, "This deletes the group for everyone, with all its lists and links.",
+        act("DELETE", `/admin/groups/${g.id}`)));
 
   return [
     h("div", { className: "row spread" },
       h("h1", {}, "Manage server"),
       btn("Back", () => show("settings"))),
-    h("p", { className: "muted" }, server),
+    h("p", { className: "muted" }, hostOf(server)),
     h("section", { className: "card stack" },
       h("h2", {}, "Backup"),
       h("p", { className: "muted" },
         "Saves everything on this server to a file. It contains everyone's links and comments, so keep it private."),
-      h("div", {}, btn("Download backup", downloadBackup))),
+      h("div", {}, btn("Download backup", () => downloadBackup(server)))),
     h("section", { className: "card stack" }, h("h2", {}, `People (${people.length})`), people.map(person)),
     h("section", { className: "card stack" },
       h("h2", {}, `Groups (${groups.length})`),
@@ -976,36 +1144,17 @@ async function showUpdate() {
   );
 }
 
-async function start() {
-  const { server, key } = await getAccount();
-  if (!key) return show("welcome");
-  if (!server) return show("server");
-  try {
-    await refresh();
-  } catch (error) {
-    showError(error);
-    if (error.code === "key_changed") return;
-    app.replaceChildren(
-      btn("Try again", async () => {
-        await start();
-      }),
-      ...(error.status === 401 ? welcomeView() : []),
-    );
-  }
-}
+const isTyping = () =>
+  [...document.querySelectorAll("input, textarea")].some((el) => el === document.activeElement || el.value);
 
 // Pick up other people's changes, unless that would interrupt typing.
 function autoRefresh() {
   showUpdate().catch(console.error);
-  if (document.hidden || screen !== "main" || !overview) return;
-  const typing = [...document.querySelectorAll("input, textarea")].some(
-    (el) => el === document.activeElement || el.value,
-  );
-  if (typing) return;
+  if (document.hidden || screen !== "main" || isTyping()) return;
   Promise.all([refresh(), reloadDetails?.()]).catch(showError);
 }
 setInterval(autoRefresh, REFRESH_MS);
 document.addEventListener("visibilitychange", autoRefresh);
 
-run(null, start);
+run(null, refresh);
 showUpdate().catch(console.error);

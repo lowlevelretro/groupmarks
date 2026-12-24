@@ -75,7 +75,7 @@ The server runs on Cloudflare's free plan. One person in the group sets it up. E
 
 5. In the extension, under "Connect to a server", enter your address and pick a name. Then create a group and choose Settings, "Invite someone". Invites include your server's address, so nobody else has to type it.
 
-6. Make yourself the admin: in Settings, choose "I have an admin code" and paste the code from step 3. It works once, within 24 hours. If it runs out, `npm run admin` makes a new one.
+6. Make yourself the admin: in Settings, under your server's name, choose "I have an admin code" and paste the code from step 3. It works once, within 24 hours. If it runs out, `npm run admin` makes a new one.
 
 **Use your own domain (optional)**
 
@@ -89,7 +89,7 @@ It runs alongside any sites you already have on that domain. Choose the address 
 
 **Manage it**
 
-Admins have a "Manage server" button in Settings. It shows who has joined, when they were last active and how much they've added, and every group and list. You can delete any of them, make other people admins, and download a backup. It doesn't show you the links and comments in other people's groups.
+Admins have a "Manage server" link in Settings, under the server's name. It shows who has joined, when they were last active and how much they've added, and every group and list. You can delete any of them, make other people admins, and download a backup. It doesn't show you the links and comments in other people's groups.
 
 If you lose your key, connect again under a new name and run `npm run admin` for a new code.
 
@@ -111,7 +111,7 @@ Restoring only works on a new, empty server, so it can't overwrite anything. Bef
 npm run restore -- groupmarks-backup-2026-12-23.json
 ```
 
-Use your own file's name. Everyone's keys keep working, and admins stay admins. If the address changed, each person enters the new one in Settings, under Server. Invites that nobody had used need sending again.
+Use your own file's name. Everyone's keys keep working, and admins stay admins. If the address changed, each person opens Settings, then "Your account here" under the server's name, and enters the new one with "This server has moved". Invites that nobody had used need sending again.
 
 To undo a recent mistake on the same server, Cloudflare can also turn the database back to an earlier time. See [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/).
 
@@ -126,6 +126,12 @@ Get the latest copy of the project and run `npm install` and `npm run deploy` ag
 - **"Sign in to Cloudflare first":** repeat step 2.
 - **More than one Cloudflare account:** set `CLOUDFLARE_ACCOUNT_ID` to the one you want, then run step 3 again. The id is in the Cloudflare dashboard's address bar.
 - **"Couldn't find a GroupMarks server" in the extension:** check the address with step 4.
+
+## Use more than one server
+
+You can be in groups on several servers at once, such as your own and a friend's. Paste an invite from any server, or choose "Add a server" in Settings. The group menu shows which server each group is on.
+
+You have a separate account on each server, with its own name and recovery key, so no server ever sees the key you use on another. Save the recovery key for each one. If a server is down, your groups on the others keep working.
 
 ## How access works
 
