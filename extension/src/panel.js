@@ -305,22 +305,31 @@ const serverField = () =>
   field("Server address", { placeholder: "groupmarks.example.com", autocapitalize: "off", spellcheck: false });
 const inviteField = () => field("Invite", { autocomplete: "off", placeholder: "Paste an invite" });
 
-async function register(server, name, key) {
+// One new key per server for each visit to a form: trying again doesn't leave extra users behind,
+// and a server that turns someone away never sees the key they go on to use elsewhere.
+function newKeys() {
+  const keys = new Map();
+  return (server) => keys.get(server) ?? keys.set(server, generateKey()).get(server);
+}
+
+// "proof" is what gets someone into a closed server: { invite } or { adminCode }.
+async function register(server, name, key, proof) {
   await checkServer(server);
-  await request({ server, key }, "POST", "/register", { name });
-  return { server, key };
+  return request({ server, key }, "POST", "/register", { name, ...proof });
 }
 
 // Works for an invite from any server. A new server gets its own new key.
-async function join(invite, name, newKey) {
+async function join(invite, name, keyFor) {
   const { server, secret: code } = parseLink(invite, INVITE, "invite");
   if (await isConnected(server)) {
     const group = await api(server, "POST", "/join", { code });
     return openGroup(server, group.id);
   }
   if (!name) throw new Error('Choose "Add a server" to join a group on a new server.');
-  const account = await register(server, name, newKey);
-  const group = await request(account, "POST", "/join", { code });
+  const account = { server, key: keyFor(server) };
+  const { group: joined } = await register(server, name, account.key, { invite: code });
+  // Servers before 0.1.5 only create the account, so joining is a second step there.
+  const group = joined ?? (await request(account, "POST", "/join", { code }));
   await addAccount(account);
   await openGroup(server, group.id);
 }
@@ -335,12 +344,21 @@ async function signIn(account) {
 
 // The first screen, and also "Add a server".
 function welcomeView() {
-  // One new key per visit to this screen, so trying again doesn't leave extra users behind.
-  const newKey = generateKey();
+  const keyFor = newKeys();
   const invite = inviteField();
   const inviteName = nameField();
   const server = serverField();
   const serverName = nameField();
+  const adminCode = field("Admin code", { autocomplete: "off", required: false });
+  const closed = h("div", { className: "stack", hidden: true },
+    h("p", {}, "This server is closed, so you need an invite to join. Ask someone who has a group there, then paste it under \"I have an invite\"."),
+    h("p", {}, "If you run this server, enter your admin code instead."),
+    adminCode);
+  // An admin code is only for the server it was made on.
+  server.addEventListener("input", () => {
+    closed.hidden = true;
+    adminCode.value = "";
+  });
   const isFirst = !servers.length;
 
   return [
@@ -349,7 +367,7 @@ function welcomeView() {
       !isFirst && btn("Back", () => show("settings"))),
     isFirst && h("p", {}, "Bookmarks you share with a group. Your own bookmarks are never touched."),
     form(
-      () => join(invite.value, inviteName.value, newKey),
+      () => join(invite.value, inviteName.value, keyFor),
       h("h2", {}, "I have an invite"),
       invite,
       inviteName,
@@ -359,11 +377,21 @@ function welcomeView() {
       async () => {
         const address = parseServer(server.value);
         if (await isConnected(address)) throw new Error(`You're already connected to ${hostOf(address)}.`);
-        await signIn(await register(address, serverName.value, newKey));
+        const account = { server: address, key: keyFor(address) };
+        const code = adminCode.value.trim();
+        try {
+          await register(address, serverName.value, account.key, code && { adminCode: code });
+        } catch (error) {
+          if (error.code !== "closed") throw error;
+          closed.hidden = false;
+          return;
+        }
+        await signIn(account);
       },
       h("h2", {}, "Connect to a server"),
       server,
       serverName,
+      closed,
       h("button", { type: "submit" }, "Connect"),
     ),
     recoveryForm("I already use GroupMarks in another browser"),
@@ -820,10 +848,10 @@ details.addEventListener("click", (e) => {
 
 function joinForm(cancel) {
   const invite = inviteField();
-  const newKey = generateKey();
+  const keyFor = newKeys();
   const name = myName();
   return form(
-    () => join(invite.value, name, newKey),
+    () => join(invite.value, name, keyFor),
     h("h2", {}, "Join a group"),
     h("div", { className: "row" }, invite, submit("Join"), cancel),
     name && h("p", { className: "muted" }, `An invite can be from any server. On a new one you'll join as ${name}.`),
@@ -1091,10 +1119,10 @@ async function downloadBackup(server) {
 
 async function manageView() {
   const server = screenServer;
-  const { people, groups } = await api(server, "GET", "/admin/server");
+  const { joining, people, groups } = await api(server, "GET", "/admin/server");
   const me = servers.find((s) => s.server === server).overview.user;
-  const act = (method, path) => async () => {
-    await api(server, method, path);
+  const act = (method, path, body) => async () => {
+    await api(server, method, path, body);
     await loadServers();
     const isAdmin = servers.find((s) => s.server === server)?.overview?.user.isAdmin;
     await show(isAdmin ? "manage" : "settings", server);
@@ -1128,11 +1156,31 @@ async function manageView() {
       deleteBox("Delete group", g.name, "This deletes the group for everyone, with all its lists and links.",
         act("DELETE", `/admin/groups/${g.id}`)));
 
+  const joiningChoice = (value, label, meaning) => {
+    const radio = h("input", { type: "radio", name: "joining", value, checked: joining === value });
+    radio.addEventListener("change", () =>
+      run(null, () =>
+        act("PATCH", "/admin/server", { joining: value })().catch((error) => {
+          radio.checked = false;
+          section.querySelector(`[value="${joining}"]`).checked = true;
+          throw error;
+        })));
+    return h("label", { className: "choice" }, radio,
+      h("span", {}, label, h("span", { className: "muted" }, meaning)));
+  };
+
+  // Servers before 0.1.5 are always open and don't say so.
+  const section = joining && h("section", { className: "card stack" },
+    h("h2", {}, "Who can join"),
+    joiningChoice("open", "Open", "Anyone who knows the server's address can join."),
+    joiningChoice("closed", "Closed", "People need an invite to join. Nobody already here is affected."));
+
   return [
     h("div", { className: "row spread" },
       h("h1", {}, "Manage server"),
       btn("Back", () => show("settings"))),
     h("p", { className: "muted" }, hostOf(server)),
+    section,
     h("section", { className: "card stack" },
       h("h2", {}, "Backup"),
       h("p", { className: "muted" },
@@ -1164,7 +1212,7 @@ async function showUpdate() {
 }
 
 const isTyping = () =>
-  [...document.querySelectorAll("input, textarea")].some((el) => el === document.activeElement || el.value);
+  [...document.querySelectorAll("input:not([type=radio]), textarea")].some((el) => el === document.activeElement || el.value);
 
 // Pick up other people's changes, unless that would interrupt typing.
 function autoRefresh() {

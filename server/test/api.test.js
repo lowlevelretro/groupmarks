@@ -17,10 +17,16 @@ let server;
 
 const newKey = () => `gm_${randomBytes(32).toString("base64url")}`;
 
+// Each request comes from its own address, so the tests don't run into the limit on joining.
+let requests = 0;
 async function call(key, method, path, body) {
   const res = await fetch(BASE + path, {
     method,
-    headers: { ...(key && { Authorization: `Bearer ${key}` }), "Content-Type": "application/json" },
+    headers: {
+      ...(key && { Authorization: `Bearer ${key}` }),
+      "Content-Type": "application/json",
+      "CF-Connecting-IP": `10.0.${requests >> 8}.${requests++ & 255}`,
+    },
     body: body && JSON.stringify(body),
   });
   return { status: res.status, data: await res.json() };
@@ -40,12 +46,20 @@ async function person(name) {
   return { key, id };
 }
 
+const execute = (sql, dir = state) =>
+  JSON.parse(
+    execFileSync(wrangler, ["d1", "execute", "groupmarks", "--local", "--json", "--command", sql,
+      "--config", "server/wrangler.jsonc", "--persist-to", dir], { encoding: "utf8" }),
+  )[0].results;
+
 let ann, bob, eve, group, list;
 
 before(async () => {
   execFileSync(wrangler, ["d1", "migrations", "apply", "groupmarks", "--local", ...common], {
     env: { ...process.env, CI: "1" },
   });
+  assert.equal(execute("SELECT value FROM settings WHERE name = 'joining'")[0].value, "closed");
+  execute("UPDATE settings SET value = 'open' WHERE name = 'joining'");
   server = spawn(wrangler, ["dev", "--port", String(PORT), ...common], { stdio: "ignore" });
   for (let i = 0; ; i++) {
     try {
@@ -317,12 +331,6 @@ test("replacing a key keeps the person and retires the old key for good", async 
   await fails(400, bob.key, "POST", "/key", { key: oldKey }); // Can't go back to it either.
 });
 
-const execute = (sql, dir = state) =>
-  JSON.parse(
-    execFileSync(wrangler, ["d1", "execute", "groupmarks", "--local", "--json", "--command", sql,
-      "--config", "server/wrangler.jsonc", "--persist-to", dir], { encoding: "utf8" }),
-  )[0].results;
-
 function adminCode(expires = Date.now() + 60_000) {
   const code = randomBytes(16).toString("hex");
   const hash = createHash("sha256").update(code).digest("hex");
@@ -334,6 +342,7 @@ test("an admin code works once, and only admins can manage the server", async ()
   const mod = await person("Mod");
   const routes = [
     ["GET", "/admin/server"],
+    ["PATCH", "/admin/server", { joining: "closed" }],
     ["GET", "/admin/backup"],
     ["POST", "/admin/backup-link"],
     ["DELETE", `/admin/people/${mod.id}`],
@@ -378,6 +387,49 @@ test("an admin code works once, and only admins can manage the server", async ()
   await ok(ann.key, "DELETE", `/admin/people/${temp.id}`);
 });
 
+test("a closed server only admits people with an invite or an admin code", async () => {
+  const join = (proof, key = newKey()) => call(key, "POST", "/register", { name: "New", ...proof });
+  const people = async () => (await ok(ann.key, "GET", "/admin/server")).people.length;
+  const invite = async () => (await ok(ann.key, "POST", `/groups/${group.id}/invites`)).code;
+  await fails(400, ann.key, "PATCH", "/admin/server", { joining: "ajar" });
+  await ok(ann.key, "PATCH", "/admin/server", { joining: "closed" });
+  assert.equal((await ok(ann.key, "GET", "/admin/server")).joining, "closed");
+
+  const before = await people();
+  const refused = await join();
+  assert.deepEqual([refused.status, refused.data.code], [403, "closed"]);
+  for (const proof of [{ invite: "0".repeat(32) }, { adminCode: "0".repeat(32) }, { adminCode: adminCode(1) }]) {
+    assert.equal((await join(proof)).status, 404);
+  }
+  const expired = await invite();
+  execute("UPDATE invites SET expires_at = 1 WHERE claim IS NULL");
+  assert.equal((await join({ invite: expired })).status, 404);
+  assert.equal(await people(), before); // Nobody who was turned away left an account behind.
+
+  // One invite makes one account, however many try at once.
+  const code = await invite();
+  const keys = [newKey(), newKey(), newKey()];
+  const tries = await Promise.all(keys.map((key) => join({ invite: code }, key)));
+  assert.deepEqual(tries.map((r) => r.status).sort(), [200, 404, 404]);
+  const at = tries.findIndex((r) => r.status === 200);
+  assert.deepEqual([tries[at].data.group, tries[at].data.isAdmin], [{ id: group.id, name: "Team" }, false]);
+  assert.equal((await ok(keys[at], "GET", "/overview")).groups[0].id, group.id);
+  assert.equal(await people(), before + 1);
+  assert.equal((await join({}, keys[at])).status, 200); // Already joined, so no invite is needed.
+
+  const admin = adminCode();
+  const admins = await Promise.all([join({ adminCode: admin }), join({ adminCode: admin })]);
+  assert.deepEqual(admins.map((r) => r.status).sort(), [200, 404]);
+  const added = admins.find((r) => r.status === 200).data;
+  assert.equal(added.isAdmin, true);
+
+  await ok(ann.key, "DELETE", `/admin/people/${tries[at].data.id}`);
+  await ok(ann.key, "DELETE", `/admin/people/${added.id}/admin`);
+  await ok(ann.key, "DELETE", `/admin/people/${added.id}`);
+  await ok(ann.key, "PATCH", "/admin/server", { joining: "open" });
+  assert.equal((await join()).status, 200);
+});
+
 test("a backup restores to an identical server", async () => {
   await ok(bob.key, "POST", `/lists/${list.id}/bookmarks`, {
     url: "https://quote.test",
@@ -400,7 +452,7 @@ test("a backup restores to an identical server", async () => {
     execFileSync(wrangler, ["d1", "migrations", "apply", "groupmarks", ...to], { env: { ...process.env, CI: "1" } });
     writeFileSync(join(copy, "restore.sql"), restoreSql(saved));
     execFileSync(wrangler, ["d1", "execute", "groupmarks", "--yes", "--file", join(copy, "restore.sql"), ...to]);
-    for (const table of ["users", "members", "bookmarks", "comments", "opened"]) {
+    for (const table of ["users", "members", "bookmarks", "comments", "opened", "settings"]) {
       assert.deepEqual(execute(`SELECT * FROM ${table}`, copy), saved.tables[table], table);
     }
   } finally {

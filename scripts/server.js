@@ -55,6 +55,6 @@ export function createAdminCode(database) {
   console.log(`
 Your admin code: ${code}
 
-In the extension, connect to your server, then open Settings, choose "I have an admin code"
-and paste it. It works once, within 24 hours. Don't share it: it gives control of the server.`);
+In the extension, connect to your server and enter the code when it asks. If you're already
+connected, open Settings and choose "I have an admin code". It works once, within 24 hours. Don't share it: it gives control of the server.`);
 }

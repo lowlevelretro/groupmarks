@@ -13,6 +13,7 @@ export const BACKUP_TABLES = [
   "archived",
   "list_seen",
   "opened",
+  "settings",
 ];
 
 export const backupFile = (rows) => ({
@@ -38,7 +39,8 @@ export function restoreSql(backup) {
       const columns = Object.keys(row);
       if (!columns.every((c) => /^[a-z_]+$/.test(c))) throw new Error("it has an unexpected column name.");
       statements.push(
-        `INSERT INTO ${table} (${columns.join(", ")}) VALUES (${columns.map((c) => sqlValue(row[c])).join(", ")});`,
+        // A new server already has its own settings, which the backup's replace.
+        `INSERT OR REPLACE INTO ${table} (${columns.join(", ")}) VALUES (${columns.map((c) => sqlValue(row[c])).join(", ")});`,
       );
     }
   }

@@ -37,6 +37,9 @@ input, select, textarea {
   background: var(--raised);
   border: 1px solid var(--line);
 }
+.choice { display: flex; gap: 8px; align-items: baseline; cursor: pointer; }
+.choice input { width: auto; flex: none; accent-color: var(--accent); }
+.choice .muted { display: block; }
 textarea { resize: vertical; min-height: 34px; }
 button {
   padding: 6px 10px;

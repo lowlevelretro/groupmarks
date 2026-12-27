@@ -135,6 +135,13 @@ async function getBookmark({ db, user }, id) {
   return bookmark;
 }
 
+const badInvite = () => new HttpError(404, "That invite is wrong, expired, or already used.");
+const badAdminCode = () => new HttpError(404, "That admin code is wrong, expired, or already used.");
+
+// Who can create an account: "open" is anyone, "closed" is only people with an invite.
+const JOINING = ["open", "closed"];
+const joining = (db) => db.prepare("SELECT value FROM settings WHERE name = 'joining'").first("value");
+
 const publicUser = ({ id, name, is_admin }) => ({ id, name, isAdmin: !!is_admin });
 
 async function register({ env, db, request, body }) {
@@ -142,11 +149,65 @@ async function register({ env, db, request, body }) {
   const hash = await keyHash(request);
   const name = text(body.name, "Name", 40);
   if (await isReplaced(db, hash)) throw keyChanged();
+  const existing = await findUser(db, hash);
+  if (existing) return publicUser(existing);
+  if (body.invite) return registerWithInvite(db, hash, name, body.invite);
+  if (body.adminCode) return registerAdmin(db, hash, name, body.adminCode);
+  if ((await joining(db)) !== "open") {
+    // Extensions before 0.1.5 don't send the invite here, so this also has to make sense to them.
+    throw new HttpError(
+      403,
+      "This server is closed, so you need an invite to join. If you have one, update GroupMarks to version 0.1.5 or later and try again.",
+      "closed",
+    );
+  }
   await db
     .prepare("INSERT INTO users (key_hash, name, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
     .bind(hash, name, Date.now())
     .run();
   return publicUser(await findUser(db, hash));
+}
+
+// Uses up the invite, creates the account and joins the group in one transaction, so one invite
+// can't make several accounts and a bad one makes none.
+async function registerWithInvite(db, keyHash, name, invite) {
+  const codeHash = await sha256(text(invite, "Invite code", 100).toLowerCase());
+  const claim = crypto.randomUUID();
+  const now = Date.now();
+  const claimed = "FROM invites WHERE code_hash = ? AND claim = ?";
+  const [, , , group] = await db.batch([
+    db
+      .prepare("UPDATE invites SET claim = ? WHERE code_hash = ? AND claim IS NULL AND expires_at > ?")
+      .bind(claim, codeHash, now),
+    db
+      .prepare(`INSERT INTO users (key_hash, name, created_at) SELECT ?, ?, ? ${claimed}`)
+      .bind(keyHash, name, now, codeHash, claim),
+    db
+      .prepare(`INSERT INTO members SELECT group_id, (SELECT id FROM users WHERE key_hash = ?), ? ${claimed}`)
+      .bind(keyHash, now, codeHash, claim),
+    db
+      .prepare(`SELECT id, name FROM groups WHERE id = (SELECT group_id ${claimed})`)
+      .bind(codeHash, claim),
+  ]);
+  if (!group.results.length) throw badInvite();
+  return { ...publicUser(await findUser(db, keyHash)), group: group.results[0] };
+}
+
+// How the person who set up a closed server gets in, the first time or after losing their key.
+async function registerAdmin(db, keyHash, name, adminCode) {
+  const codeHash = await sha256(text(adminCode, "Admin code", 100).toLowerCase());
+  const now = Date.now();
+  const [added] = await db.batch([
+    db
+      .prepare(
+        `INSERT INTO users (key_hash, name, created_at, is_admin)
+         SELECT ?, ?, ?, 1 FROM admin_codes WHERE code_hash = ? AND expires_at > ?`,
+      )
+      .bind(keyHash, name, now, codeHash, now),
+    db.prepare("DELETE FROM admin_codes WHERE code_hash = ?").bind(codeHash),
+  ]);
+  if (!added.meta.changes) throw badAdminCode();
+  return publicUser(await findUser(db, keyHash));
 }
 
 async function replaceKey({ db, user, request, body }) {
@@ -232,7 +293,7 @@ async function claimAdmin({ env, db, user, request, body }) {
       .bind(user.id, hash, Date.now()),
     db.prepare("DELETE FROM admin_codes WHERE code_hash = ?").bind(hash),
   ]);
-  if (!updated.meta.changes) throw new HttpError(404, "That admin code is wrong, expired, or already used.");
+  if (!updated.meta.changes) throw badAdminCode();
   return { ok: true };
 }
 
@@ -256,6 +317,7 @@ async function serverSummary({ db }) {
     ),
   ]);
   return {
+    joining: await joining(db),
     people: people.results.map((p) => ({
       id: p.id,
       name: p.name,
@@ -272,6 +334,12 @@ async function serverSummary({ db }) {
         .map(({ id, name, links }) => ({ id, name, links })),
     })),
   };
+}
+
+async function changeServer({ db, body }) {
+  if (!JOINING.includes(body.joining)) throw new HttpError(400, "A server is either open or closed.");
+  await db.prepare("INSERT OR REPLACE INTO settings VALUES ('joining', ?)").bind(body.joining).run();
+  return { ok: true };
 }
 
 async function findPerson(db, id) {
@@ -483,7 +551,7 @@ async function join({ env, db, user, request, body }) {
     )
     .bind(user.id, hash, now)
     .first();
-  if (!group) throw new HttpError(404, "That invite is wrong, expired, or already used.");
+  if (!group) throw badInvite();
   const result = { id: group.id, name: group.name };
   if (group.member) return result; // Already in: leave the code for someone else.
 
@@ -755,6 +823,7 @@ const routes = [
   ["DELETE", /^\/api\/account$/, deleteAccount],
   ["POST", /^\/api\/admin\/claim$/, claimAdmin],
   ["GET", /^\/api\/admin\/server$/, adminOnly(serverSummary)],
+  ["PATCH", /^\/api\/admin\/server$/, adminOnly(changeServer)],
   ["GET", /^\/api\/admin\/backup$/, adminOnly(backup)],
   ["POST", /^\/api\/admin\/backup-link$/, adminOnly(createBackupLink)],
   ["DELETE", /^\/api\/admin\/people\/(\d+)$/, adminOnly(adminDeletePerson)],
