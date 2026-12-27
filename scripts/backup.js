@@ -13,7 +13,11 @@ const path = out ?? `groupmarks-backup-${new Date().toISOString().slice(0, 19).r
 if (existsSync(path)) fail(`${path} already exists.`);
 
 const database = connect(local);
-const rows = BACKUP_TABLES.map((table) => database.query(`SELECT * FROM ${table}`));
+// A server that hasn't been updated yet can lack the newest tables, and is worth backing up first.
+const existing = database.query("SELECT name FROM sqlite_master WHERE type = 'table'").map((t) => t.name);
+const rows = BACKUP_TABLES.map((table) =>
+  existing.includes(table) ? database.query(`SELECT * FROM ${table}`) : [],
+);
 // Only you can read the file: it holds everyone's links and comments.
 writeFileSync(path, JSON.stringify(backupFile(rows)), { mode: 0o600 });
 const count = (table) => rows[BACKUP_TABLES.indexOf(table)].length;
