@@ -31,7 +31,7 @@ npm run build:safari   # also wraps dist/safari in dist/GroupMarks.app (needs Xc
 
 After changing the code, rebuild and reload the extension in each browser.
 
-The extension has no server built in. Under "Connect to a server", enter `localhost:8787`. A new server is closed, so it asks for an admin code: run `npm run admin -- --local` to make one.
+The extension has no server built in. Under "Connect to a server", enter `localhost:8787`. A new server is closed, so it says you need an invite. As the first person in, enter an admin code instead: run `npm run admin -- --local` to make one.
 
 Click the GroupMarks toolbar button to open the panel (a popup in Safari). Using two browsers gives you two people to test with.
 

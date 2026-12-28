@@ -352,7 +352,7 @@ function welcomeView() {
   const adminCode = field("Admin code", { autocomplete: "off", required: false });
   const closed = h("div", { className: "stack", hidden: true },
     h("p", {}, "This server is closed, so you need an invite to join. Ask someone who has a group there, then paste it under \"I have an invite\"."),
-    h("p", {}, "If you run this server, enter your admin code instead."),
+    h("p", {}, "If you run this server, enter the admin code from setup instead (npm run admin makes a new one)."),
     adminCode);
   // An admin code is only for the server it was made on.
   server.addEventListener("input", () => {
