@@ -1196,7 +1196,8 @@ async function manageView() {
 // ---- Start ----
 
 // Safari has no side panel, so this page opens as a popup, which needs its own width.
-const isSafari = !ext.sidePanel && !ext.sidebarAction;
+// Firefox for Android has no sidebar either, but its popup fills the screen and the store updates it.
+const isSafari = !ext.sidePanel && !ext.sidebarAction && !/Firefox\//.test(navigator.userAgent);
 if (isSafari) document.documentElement.classList.add("popup");
 
 async function showUpdate() {

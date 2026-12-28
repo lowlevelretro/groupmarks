@@ -15,7 +15,15 @@ if (ext.sidePanel) {
   ext.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
 } else if (ext.sidebarAction) {
   ext.action.onClicked.addListener(() => ext.sidebarAction.toggle());
-} // Safari opens the popup named in its manifest.
+} else if (!ext.runtime.getManifest().action.default_popup) {
+  // Firefox for Android has no sidebar, so the panel opens as a popup, which fills the screen.
+  // Safari doesn't need this: it opens the popup named in its manifest.
+  ext.action.setPopup({ popup: "src/panel.html" });
+  // If the tap itself woke this page, the popup wasn't set yet and the tap arrives here instead.
+  ext.action.onClicked.addListener(() => ext.action.openPopup?.());
+  // Wakes this page when the browser starts, so the popup is set before the first tap.
+  ext.runtime.onStartup.addListener(() => {});
+}
 
 // Sent when someone opens a link. The panel can't do this itself, because Safari closes the
 // popup, and any request it had started, as soon as the new tab appears.
