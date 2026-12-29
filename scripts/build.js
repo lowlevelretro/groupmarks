@@ -43,6 +43,8 @@ const manifests = {
           required: ["bookmarksInfo", "personalCommunications", "personallyIdentifyingInfo", "authenticationInfo"],
         },
       },
+      // Lists the add-on for Firefox for Android too. Without this the store offers it on desktop only.
+      gecko_android: { strict_min_version: "142.0" },
     },
   },
   safari: {
