@@ -27,7 +27,7 @@ npm run build:safari   # also wraps dist/safari in dist/GroupMarks.app (needs Xc
   2. In the Developer tab, turn on "Allow unsigned extensions". Safari resets this each time it quits.
   3. Open `dist/GroupMarks.app` once, then turn on GroupMarks in Safari's Settings, under Extensions.
 
-  Signing the app with an Apple developer team should avoid step 2: `GROUPMARKS_TEAM=<team id> npm run build:safari` (not tried yet). To give the app to other people, it also needs a paid Apple developer account.
+  Signing the app with an Apple developer team should avoid step 2: `GROUPMARKS_TEAM=<team id> npm run build:safari`. To give the app to other people, it also needs a paid Apple developer account.
 
 After changing the code, rebuild and reload the extension in each browser.
 
@@ -35,7 +35,9 @@ The extension has no server built in. Under "Connect to a server", enter `localh
 
 Click the GroupMarks toolbar button to open the panel (a popup in Safari). Using two browsers gives you two people to test with.
 
-`npm test` runs the server tests. `npm run lint:firefox` checks the Firefox build.
+`npm test` runs all the tests: the server's, and the extension's panel in a real Chrome. `npm run test:server` and `npm run test:extension` run one set. If the panel tests can't find a browser, run `npx puppeteer browsers install chrome` once. `npm run lint:firefox` checks the Firefox build.
+
+[CHANGELOG.md](CHANGELOG.md) lists what changed in each version.
 
 ## Run your own server
 

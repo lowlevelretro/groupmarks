@@ -60,7 +60,8 @@ before(async () => {
   });
   assert.equal(execute("SELECT value FROM settings WHERE name = 'joining'")[0].value, "closed");
   execute("UPDATE settings SET value = 'open' WHERE name = 'joining'");
-  server = spawn(wrangler, ["dev", "--port", String(PORT), ...common], { stdio: "ignore" });
+  // Any free inspector port, because two servers starting together can pick the same one and fail.
+  server = spawn(wrangler, ["dev", "--port", String(PORT), "--inspector-port", "0", ...common], { stdio: "ignore" });
   for (let i = 0; ; i++) {
     try {
       await fetch(BASE);
