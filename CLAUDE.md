@@ -57,13 +57,15 @@ On the Linux laptop, the Android SDK, emulator and Java are in `~/Android`, and 
 - **Firefox:** 0.1.6 uploaded 2026-12-29, with Android included. Review result not known. The panel was tested on the Android emulator, not on a real phone.
 - **Safari:** built for local use only. The update notice stays quiet until a GitHub release includes a Safari download, and there are none yet.
 
+## Decided
+
+- Keep the `tabs` permission, even though Chrome warns about "browsing history" for it. Without it, saving a page after switching tabs with the panel open would take an extra click. (2026-12-30)
+- Removing someone from a group doesn't cancel its unused invites. They expire after 48 hours instead, which is simpler. (2026-12-30)
+
 ## Ideas, not decided
 
-Ask before building any of these.
+Ask before building.
 
-- Drop the `tabs` permission, which removes Chrome's "read your browsing history" prompt. Cost: an extra toolbar click after switching tabs with the panel open.
-- A "How do I get a server?" link on the first screen, pointing to the README.
-- Cancel a group's unused invites when someone is removed.
 - Safari on iPhone. Needs a Mac: `scripts/build-safari.js` builds only the Mac app (`--macos-only`) and would need to build an iOS one too. Check the fixed 380px popup width on small iPhones, and hide the GitHub update notice, since App Store installs update themselves. Sharing it needs the paid Apple developer account.
 
 ## Which computers these notes cover
