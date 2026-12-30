@@ -26,7 +26,8 @@ p { margin: 0; }
 ul { margin: 0; padding-left: 20px; }
 .muted { color: var(--muted); font-size: 12px; }
 .update { padding: 8px 12px; border-bottom: 1px solid var(--line); }
-.update a { color: var(--accent); }
+.update a, .help a { color: var(--accent); }
+.help { font-size: 12px; }
 .notice { padding: 8px 12px; color: var(--alert); border-bottom: 1px solid var(--line); }
 
 input, select, textarea, button { font: inherit; color: inherit; border-radius: 6px; }

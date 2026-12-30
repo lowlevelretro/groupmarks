@@ -115,6 +115,12 @@ test("an invite admits exactly one person", async () => {
   await fails(403, bob.key, "POST", `/groups/${group.id}/invites`);
 });
 
+test("an invite lasts 48 hours", async () => {
+  const { expiresAt } = await ok(ann.key, "POST", `/groups/${group.id}/invites`);
+  const hours = (expiresAt - Date.now()) / 3_600_000;
+  assert.ok(hours > 47.9 && hours <= 48, `${hours} hours`);
+});
+
 test("bookmarks and comments show their author and count as unread for others", async () => {
   const { id } = await ok(bob.key, "POST", `/lists/${list.id}/bookmarks`, {
     url: "https://example.com/a",

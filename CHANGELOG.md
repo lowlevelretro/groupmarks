@@ -4,6 +4,14 @@ What changed in each version of GroupMarks, newest first. Each version has a mat
 
 ## Unreleased
 
+### Added
+- A "How do I get a server?" link on the first screen, to the setup guide.
+
+### Changed
+- Invites expire after 48 hours instead of 7 days, once the server is updated. Invites already made keep their 7 days.
+- Invites show the time they expire, not just the date.
+
+### Development
 - Added tests that use the extension's panel in a real Chrome.
 
 ## 0.1.6 (2026-12-29)

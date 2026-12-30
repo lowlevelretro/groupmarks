@@ -149,7 +149,7 @@ You have a separate account on each server, with its own name and recovery key, 
 ## How access works
 
 - The extension generates a random key. The server stores only its SHA-256 hash.
-- Only a group's owner can invite. Each invite code works once and expires after 7 days.
+- Only a group's owner can invite. Each invite code works once and expires after 48 hours.
 - A lost key can't be recovered. Copy it from Settings and keep it somewhere safe.
 - If a key leaks, "Replace my key" in Settings retires it at once. Your other browsers then need the new recovery key. Whoever has the leaked key can do this too, so act quickly.
 - "Delete my account" in Settings removes a person's links and comments everywhere, the lists they created, and the groups they own. Lists made before this was added count as the group owner's.

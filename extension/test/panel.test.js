@@ -4,7 +4,7 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -97,6 +97,14 @@ after(async () => {
     await exited;
   }
   rmSync(state, { recursive: true, force: true });
+});
+
+test("the first screen links to the guide for setting up a server", async () => {
+  await see(ann.panel, "How do I get a server?");
+  const [page, heading] = (await ann.panel.$eval(".help a", (a) => a.href)).split("#");
+  assert.equal(page, "https://github.com/lowlevelretro/groupmarks");
+  const headings = readFileSync("README.md", "utf8").match(/^#+ .+$/gm);
+  assert.ok(headings.some((h) => h.replace(/^#+ /, "").toLowerCase().replaceAll(" ", "-") === heading));
 });
 
 test("a wrong server address is explained", async () => {

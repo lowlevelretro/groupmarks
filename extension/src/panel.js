@@ -28,6 +28,7 @@ const detailsNotice = h("p", { className: "notice", role: "alert", hidden: true 
 const REFRESH_MS = 60_000;
 
 const SLOW_MS = 2500;
+const SERVER_GUIDE = "https://github.com/lowlevelretro/groupmarks#run-your-own-server";
 
 let servers = []; // One per account: { server, overview, error }. The overview lists its groups.
 let selected = {}; // The open list: { server, groupId, listId }. Ids are only unique per server.
@@ -393,6 +394,8 @@ function welcomeView() {
       serverName,
       closed,
       h("button", { type: "submit" }, "Connect"),
+      h("p", { className: "help" },
+        h("a", { href: SERVER_GUIDE, target: "_blank", rel: "noopener noreferrer" }, "How do I get a server?")),
     ),
     recoveryForm("I already use GroupMarks in another browser"),
   ];
@@ -882,7 +885,10 @@ function inviteBox(group) {
     btn("Invite someone", async () => {
       const { code, expiresAt } = await api(group.server, "POST", `/groups/${group.id}/invites`);
       const link = inviteLink(group.server, code);
-      const until = new Date(expiresAt).toLocaleDateString(undefined, { dateStyle: "medium" });
+      // Names the time zone, because the message may go to someone in another one.
+      const until = new Date(expiresAt).toLocaleString(undefined, {
+        month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+      });
       const message =
         `${group.me.name} invited you to share bookmarks in "${group.name}" on GroupMarks.\n\n` +
         `1. Install the GroupMarks browser extension.\n` +

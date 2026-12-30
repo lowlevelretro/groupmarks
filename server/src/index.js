@@ -1,7 +1,7 @@
 import { BACKUP_TABLES, backupFile } from "./backup.js";
 
 const DAY = 24 * 60 * 60 * 1000;
-const INVITE_LIFETIME = 7 * DAY;
+const INVITE_LIFETIME = 2 * DAY; // Short, because removing someone from a group doesn't cancel its invites.
 const PAGE_SIZE = 50;
 const BACKUP_LINK_LIFETIME = 60 * 1000;
 const ACTIVE_STEP = 60 * 60 * 1000; // Record activity at most hourly, to save writes.
